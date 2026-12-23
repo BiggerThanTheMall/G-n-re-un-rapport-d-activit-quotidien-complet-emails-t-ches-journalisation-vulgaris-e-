@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA Modulr - Rapport Quotidien
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      5.10.1
+// @version      5.10.2
 // @description  Génération automatique du rapport d’activité quotidien dans Modulr
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -1165,6 +1165,13 @@
                 const html = await Utils.fetchPage(url);
                 const doc = Utils.parseHTML(html);
 
+                // Le compteur de l'onglet n'est personnel qu'avec le filtre du compte, sans autre restriction.
+                const assignee=doc.querySelector('select[name="assigned_to"]'), form=assignee?.closest('form');
+                const selected=assignee?.value===Utils.getUserData(connectedUser).logValue;
+                const inbox=doc.querySelector('.entity_menu_item_0')?.textContent?.trim().match(/^Emails reçus\s*\(\s*(\d+)\s*\)$/i);
+                const generic=form&&!Array.from(form.querySelectorAll('input[type="checkbox"],input[type="text"],select[multiple]')).some(e=>e.checked||e.type!=='checkbox'&&e.value?.trim());
+                const box=form?.querySelector('select[name="mailbox_id"]')?.value;
+                if(selected&&inbox&&generic&&box==='all')return Number(inbox[1]);
                 // Priorité aux vrais liens d'affectation Modulr, comme dans la version
                 // qui fonctionnait avant la refonte. Fallback élargi si le markup varie.
                 let candidates = Array.from(doc.querySelectorAll('a[href*="emails/assign"]'));
@@ -1666,7 +1673,7 @@
                             completedDate,
                             time: sameDay ? audit.lastModifiedTime : '',
                             closedTime: sameDay ? audit.lastModifiedTime : '',
-                            closedBy: sameDay ? audit.lastModifiedBy : '',
+                            closedBy: '',lastModifiedBy:sameDay?audit.lastModifiedBy:'',
                             createdBy: audit.createdBy || '',
                             createdDate: audit.createdDate || '',
                             isPriority: !!row.querySelector('.fa-exclamation'),
@@ -2804,13 +2811,15 @@
             }
             const journalClosed=[];
             for(const [id,group] of taskGroups){
-                const cancelled=group.some(log=>['cancelled','canceled','annule','annulee'].includes(this.normalize(this.newValue(log,'task_state'))));
-                const closeLog=group.find(log=>{
-                    const c=this.change(log,'closing_date')||this.change(log,'completion_date')||this.change(log,'completed_date')||this.change(log,'closed_date');
-                    const after=String(c?.newValueRaw||'').trim();
-                    return c && after && after!=='-';
-                });
-                if(closeLog && !cancelled) journalClosed.push({id,log:closeLog});
+                // La liste est triée du plus récent au plus ancien. Une réouverture ou
+                // annulation postérieure invalide la clôture précédente du même dossier.
+                const lastState=group.find(log=>['task_close','task_reopen','task_cancel'].includes(JournalEventDictionary.classify(log).subtype));
+                if (lastState && JournalEventDictionary.classify(lastState).subtype==='task_close'){
+                    const c=this.change(lastState,'closing_date')||this.change(lastState,'completion_date')||this.change(lastState,'completed_date')||this.change(lastState,'closed_date');
+                    const closing=String(c?.newValueRaw||'').trim();
+                    const date=closing.match(/\b\d{2}\/\d{2}\/\d{4}\b/)?.[0]||closing.replace(/^(\d{4})-(\d\d)-(\d\d).*$/,'$3/$2/$1');
+                    if(!/^\d\d\/\d\d\/\d{4}$/.test(date)||date===Utils.getTodayDate())journalClosed.push({id,log:lastState});
+                }
                 for(const log of group){
                     const note=this.change(log,'notes');
                     if(note){
@@ -2823,6 +2832,12 @@
             }
             const engineTaskMap=uniqueById(tasksCompleted,t=>String(t.id||''));
             const journalTaskMap=new Map(journalClosed.map(x=>[String(x.id),x]));
+            for(const [id,t] of engineTaskMap){
+                const row=journalTaskMap.get(id)?.log;
+                t.closedBy=row?.user||'';
+                t.closedTime=row?this.time(row):'';
+                t.time=t.closedTime;
+            }
             const taskJournalOnly=[...journalTaskMap.keys()].filter(id=>!engineTaskMap.has(id)).map(id=>journalTaskMap.get(id));
             const taskEngineOnly=[...engineTaskMap.keys()].filter(id=>!journalTaskMap.has(id)).map(id=>engineTaskMap.get(id));
             for(const extra of taskJournalOnly){
@@ -3042,6 +3057,9 @@
             const overduePendingTasks = pendingTasks.filter(task => task.isOverdue).length;
             const normalPendingTasks = Math.max(0, pendingTasks.length - overduePendingTasks);
             const estimatesKnown = Number.isSafeInteger(assignedEstimates.total);
+            const closedKnown=!(this.data.gaps||[]).includes('Tâches terminées indisponibles');
+            const journalClosures=auditMeta.paginationComplete&&Number.isSafeInteger(crossChecks.tasks?.journalCount)?crossChecks.tasks.journalCount:'—';
+            const closedAssigned=closedKnown?tasksCompleted.length:'—';
             const tasksKnown=!(this.data.gaps||[]).includes('Tâches à traiter indisponibles');
             const emailsKnown=Number.isSafeInteger(pendingEmailsCount);
             const totalPending = estimatesKnown && emailsKnown && tasksKnown ? assignedEstimates.total + pendingEmailsCount + pendingTasks.length : '—';
@@ -3173,16 +3191,17 @@
                     rows.push(`<div class="ltoa-cross-row is-journal"><b>Journalisation uniquement</b><span>${Utils.escapeHtml(itemLabel)} ${Utils.escapeHtml(item.id || log.entityId || '—')} · ${Utils.escapeHtml(log.date || log.time || '')}</span></div>`);
                 }
                 for (const item of engineOnly) {
-                    rows.push(`<div class="ltoa-cross-row is-engine"><b>Moteur principal uniquement</b><span>${Utils.escapeHtml(itemLabel)} ${Utils.escapeHtml(item.id || '—')} · ${Utils.escapeHtml(item.closedTime || item.time || item.date || '')}</span></div>`);
+                    rows.push(`<div class="ltoa-cross-row is-engine"><b>Liste ModulR uniquement</b><span>${Utils.escapeHtml(itemLabel)} ${Utils.escapeHtml(item.id || '—')} · ${Utils.escapeHtml(item.closedTime || item.time || item.date || '')}</span></div>`);
                 }
                 return `
                     <div class="ltoa-cross-check">
-                        <div class="ltoa-cross-head"><strong>Contrôle croisé · ${Utils.escapeHtml(label)}</strong><span>Moteur ${check.engineCount} · Journalisation ${check.journalCount}${Utils.escapeHtml(sourceHint)}</span></div>
+                        <div class="ltoa-cross-head"><strong>Contrôle croisé · ${Utils.escapeHtml(label)}</strong><span>Liste ${check.engineCount} · Journal personnel ${check.journalCount}${Utils.escapeHtml(sourceHint)}</span></div>
                         ${rows.join('')}
                     </div>`;
             };
 
-            const taskCrossHtml = renderSourceCrossCheck('Tâches clôturées', crossChecks.tasks, 'Tâche n°');
+            const taskCrossHtml = (crossChecks.tasks?.engineOnly?.length||crossChecks.tasks?.journalOnly?.length ?
+                '<p class="ltoa-muted">La liste compte les tâches attribuées et terminées. Le journal compte les clôtures enregistrées par ce compte. Une autre personne peut intervenir sur une tâche attribuée.</p>' : '') + renderSourceCrossCheck('Tâches clôturées', crossChecks.tasks, 'Tâche n°');
             const emailCrossHtml = renderSourceCrossCheck('Emails envoyés', crossChecks.emailsSent, 'Email n°');
             const emailClassifiedCrossHtml = renderSourceCrossCheck('Emails classés', crossChecks.emailsClassified, 'Email n°');
 
@@ -3360,9 +3379,10 @@
                 <span class="ltoa-work-status ltoa-estimate-status ${estimateStatusClass(item.label)}"><b>${item.count}</b><small>${Utils.escapeHtml(item.label)}</small></span>
             `).join('');
         
+            const dayCaption=date===Utils.getRealTodayDate()?'aujourd’hui':'le '+Utils.escapeHtml(date);
             const emailSummary = `
-                <button type="button" class="ltoa-metric-btn" data-section="emails" data-kind="sent" data-detail-title="Emails · ${emailsSent.length} envoyés aujourd’hui"><b>${emailsSent.length}</b> envoyés aujourd’hui</button>
-                <button type="button" class="ltoa-metric-btn" data-section="emails" data-kind="affected" data-detail-title="Emails · ${emailsAffected.length} classés aujourd’hui"><b>${emailsAffected.length}</b> classés aujourd’hui</button>
+                <button type="button" class="ltoa-metric-btn" data-section="emails" data-kind="sent" data-detail-title="Emails · ${emailsSent.length} envoyés ${dayCaption}"><b>${emailsSent.length}</b> envoyés ${dayCaption}</button>
+                <button type="button" class="ltoa-metric-btn" data-section="emails" data-kind="affected" data-detail-title="Emails · ${emailsAffected.length} classés ${dayCaption}"><b>${emailsAffected.length}</b> classés ${dayCaption}</button>
                 <span class="ltoa-metric-btn" style="cursor:default"><b>${emailsKnown ? pendingEmailsCount : '—'}</b> à traiter</span>`;
         
             const callInbound = aircallCalls.filter(call => call.type === 'entrant').length;
@@ -3448,7 +3468,7 @@
                                         </div>
                                         <div class="ltoa-work-card">
                                             <div class="ltoa-work-card-head"><span>Emails à traiter</span><strong>${emailsKnown ? pendingEmailsCount : '—'}</strong></div>
-                                            <p>Emails affectés toujours en attente de traitement</p>
+                                            <p>Boîte personnelle${this.data.stockTime?' · relevée à '+Utils.escapeHtml(this.data.stockTime):''}</p>
                                         </div>
                                         <div class="ltoa-work-card">
                                             <div class="ltoa-work-card-head"><span>Tâches à traiter</span><strong>${tasksKnown ? pendingTasks.length : '—'}</strong></div>
@@ -3456,7 +3476,7 @@
                                             <div class="ltoa-work-statuses">
                                                 <span class="ltoa-work-status ltoa-task-status is-todo"><b>${tasksKnown ? normalPendingTasks : '—'}</b><small>À faire</small></span>
                                                 <span class="ltoa-work-status ltoa-task-status is-overdue"><b>${tasksKnown ? overduePendingTasks : '—'}</b><small>En retard</small></span>
-                                                <span class="ltoa-work-status ltoa-task-status is-done"><b>${tasksCompleted.length}</b><small>Traitées aujourd’hui</small></span>
+                                                <span class="ltoa-work-status ltoa-task-status is-done"><b>${journalClosures}</b><small>Clôtures du journal</small></span>
                                             </div>
                                         </div>
                                     </div>
@@ -3503,9 +3523,9 @@
                                 ${section(
                                     'tasks',
                                     'Tâches',
-                                    tasksCompleted.length,
-                                    `<span class="ltoa-metric-btn" style="cursor:default"><b>${tasksCompleted.length}</b> terminées</span>`,
-                                    `${taskCrossHtml}${tasksCompleted.length ? renderTaskCards(tasksCompleted) : '<div class="ltoa-empty">Aucune tâche terminée aujourd’hui</div>'}`
+                                    closedAssigned,
+                                    `<span class="ltoa-metric-btn" style="cursor:default"><b>${closedAssigned}</b> attribuées et terminées</span><span class="ltoa-metric-btn" style="cursor:default"><b>${journalClosures}</b> clôtures du journal personnel</span>`,
+                                    `${taskCrossHtml}${tasksCompleted.length ? renderTaskCards(tasksCompleted) : (closedKnown?'<div class="ltoa-empty">Aucune tâche attribuée terminée sur la période</div>':'<div class="ltoa-empty">Liste des tâches terminées indisponible</div>')}`
                                 )}
         
                                 ${section(
@@ -4091,7 +4111,7 @@
                     <div class="ltoa-secondary-summary">
                         <div class="ltoa-summary-card"><strong>${activeClients.length}</strong><span>clients / contacts concernés</span></div>
                         <div class="ltoa-summary-card"><strong>${totalActions}</strong><span>actions rattachées à un client</span></div>
-                        <div class="ltoa-summary-card"><strong>${tasksCompleted.length}</strong><span>tâches terminées sur la journée</span></div>
+                        <div class="ltoa-summary-card"><strong>${tasksCompleted.length}</strong><span>tâches attribuées et terminées</span></div>
                     </div>
                     <div class="ltoa-client-tools">
                         <input id="ltoa-client-search" class="ltoa-client-search" type="search" placeholder="Rechercher un client, un email ou un numéro de fiche…">
@@ -4227,7 +4247,7 @@
             time: extractTime(item.closedTime, item.time, item.completedDate),
             title: item.title || 'Tâche',
             client: item.clientName || item.client || '',
-            detail: item.closedBy ? `Clôturée par ${item.closedBy}` : 'Tâche clôturée',
+            detail: item.closedBy ? `Clôturée par ${item.closedBy}` : 'Tâche attribuée et terminée · auteur non confirmé',
             summary: item.content || ''
         }));
 
@@ -5336,114 +5356,26 @@ ${chronoHTML}
     // LOADER UI
     // ============================================
     function showLoader() {
-        const reportDate = Utils.getTodayDate();
-        const realToday = Utils.getRealTodayDate();
-        const isPastDate = reportDate !== realToday;
-        const dateDisplay = isPastDate
-            ? `📅 <span style="color: #ff9800; font-weight: bold;">${reportDate}</span> <span style="background: #ff9800; color: white; padding: 2px 8px; border-radius: 3px; font-size: 11px;">Rétrospectif</span>`
-            : `📅 ${reportDate}`;
-
-        const loader = document.createElement('div');
-        loader.id = 'ltoa-loader';
-        loader.innerHTML = `
-            <div style="
-                position: fixed;
-                top: 0;
-                left: 0;
-                width: 100%;
-                height: 100%;
-                background: rgba(0,0,0,0.9);
-                z-index: 999999;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-                align-items: center;
-                color: white;
-                font-family: Arial, sans-serif;
-            ">
-                <div style="
-                    background: white;
-                    border-radius: 15px;
-                    padding: 40px 60px;
-                    text-align: center;
-                    box-shadow: 0 20px 60px rgba(0,0,0,0.3);
-                    min-width: 400px;
-                ">
-                    <div style="font-size: 60px; margin-bottom: 20px;" id="loader-emoji">⏳</div>
-                    <h2 style="color: #333; margin: 0 0 10px 0;" id="loader-title">Génération du rapport...</h2>
-                    <p style="color: #666; margin: 0 0 5px 0; font-size: 14px;">${dateDisplay}</p>
-                    <p style="color: #666; margin: 0 0 20px 0; min-height: 20px;" id="loader-status">Initialisation...</p>
-
-                    <div style="width: 300px; height: 8px; background: #e0e0e0; border-radius: 4px; overflow: hidden; margin-bottom: 30px;">
-                        <div id="loader-progress" style="width: 0%; height: 100%; background: linear-gradient(90deg, #c62828, #ff5722); transition: width 0.5s ease;"></div>
-                    </div>
-
-                    <div id="loader-steps" style="text-align: left; font-size: 14px;">
-                        <p style="margin: 8px 0; color: #666;" id="step-1">⏳ Emails envoyés...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-2">⏳ Emails affectés...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-3">⏳ Tâches terminées...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-4">⏳ Tâches en retard...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-5">⏳ Devis...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-6">⏳ Contrats...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-7">⏳ Sinistres...</p>
-                        <p style="margin: 8px 0; color: #bbb;" id="step-8">⏳ Autres actions...</p>
-                    </div>
-                </div>
-            </div>
-        `;
+        const loader=document.createElement('div');
+        loader.id='ltoa-loader';loader.setAttribute('role','dialog');loader.setAttribute('aria-modal','true');
+        loader.setAttribute('aria-label','Préparation du rapport');
+        loader.style.cssText='position:fixed;inset:0;display:grid;place-items:center;z-index:999999;background:rgba(16,35,53,.42);backdrop-filter:blur(2px);padding:16px';
+        loader.innerHTML=`<section style="font:inherit;color:#1b2b3a;background:white;box-shadow:0 12px 44px #122b4330;border:1px solid #dfe7ed;border-radius:16px;padding:24px;width:min(410px,92vw);box-sizing:border-box">
+            <div style="font-size:12px;font-weight:600;letter-spacing:.03em;color:#527085">RAPPORT D’ACTIVITÉ · ${Utils.escapeHtml(Utils.getTodayDate())}</div>
+            <h2 style="margin:9px 0 15px;font-size:20px;line-height:1.35;color:#142e40">Préparation du rapport</h2>
+            <div style="height:6px;border-radius:6px;overflow:hidden;background:#e6edf2"><div class="ltoa-bar" style="height:100%;width:0;background:#246283;transition:width .25s ease"></div></div>
+            <div style="display:flex;justify-content:space-between;font-size:13px;margin-top:12px;color:#42596b;gap:12px"><span role="status"></span><strong class="ltoa-step"></strong></div>
+            <p style="font-size:12px;color:#607488;margin:16px 0 0">Laisse cet onglet ouvert. Tu peux continuer à travailler dans un autre onglet.</p></section>`;
         document.body.appendChild(loader);
-
+        const status=loader.querySelector('[role=status]'),step=loader.querySelector('.ltoa-step'),bar=loader.querySelector('.ltoa-bar');
         return {
-            update: (step, progress, status) => {
-                const statusEl = document.getElementById('loader-status');
-                const progressEl = document.getElementById('loader-progress');
-                if (statusEl) statusEl.textContent = status;
-                if (progressEl) progressEl.style.width = `${progress}%`;
-
-                for (let i = 1; i <= 8; i++) {
-                    const stepEl = document.getElementById(`step-${i}`);
-                    if (stepEl) {
-                        if (i < step) {
-                            stepEl.innerHTML = stepEl.innerHTML.replace('⏳', '✅');
-                            stepEl.style.color = '#4caf50';
-                        } else if (i === step) {
-                            stepEl.style.color = '#333';
-                            stepEl.style.fontWeight = 'bold';
-                        }
-                    }
-                }
-            },
-            updateStatus: (status) => {
-                const el = document.getElementById('loader-status');
-                if (el) el.textContent = status;
-            },
-            complete: () => {
-                const emoji = document.getElementById('loader-emoji');
-                const title = document.getElementById('loader-title');
-                const progress = document.getElementById('loader-progress');
-
-                if (emoji) emoji.textContent = '✅';
-                if (title) title.textContent = 'Rapport prêt !';
-                if (progress) progress.style.width = '100%';
-
-                for (let i = 1; i <= 8; i++) {
-                    const stepEl = document.getElementById(`step-${i}`);
-                    if (stepEl) {
-                        stepEl.innerHTML = stepEl.innerHTML.replace('⏳', '✅');
-                        stepEl.style.color = '#4caf50';
-                    }
-                }
-            },
-            remove: () => {
-                const el = document.getElementById('ltoa-loader');
-                if (el) el.remove();
-            }
+            update:(n,p,s)=>{step.textContent=n+'/9';status.textContent=s;bar.style.width=p+'%';},
+            updateStatus:s=>{status.textContent=s;},
+            complete:()=>{bar.style.width='100%';step.textContent='9/9';status.textContent=gaps.size?'Vérifications à consulter':'Rapport prêt';},
+            remove:()=>loader.remove()
         };
     }
 
-    // ============================================
-    // GÉNÉRATION DU RAPPORT
-    // ============================================
     let reportBusy = false;
     const gaps=new Set();
     function warnReport(key) { gaps.add(key); }
@@ -5478,14 +5410,7 @@ ${chronoHTML}
             const emailsSent = await EmailsSentCollector.collect(connectedUser, loader.updateStatus);
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
-            // Étape 2: Stock actuel d'emails à traiter.
-            // On le lit AVANT d'activer l'affichage des emails traités afin de rester
-            // sur l'état normal de la boîte de réception.
-            loader.update(2, 10, 'Comptage emails à traiter...');
-            const pendingEmailsCount = await PendingEmailsCollector.collect(connectedUser, loader.updateStatus);
-            if(!Number.isSafeInteger(pendingEmailsCount))warnReport('Compteur des mails à traiter indisponible');
-            await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
-
+            loader.update(2, 18, 'Lecture du journal personnel…');
             const journalUrl='https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
             let previousJournal;
             try{previousJournal=await Utils.rememberFilter(journalUrl,'select[name="filters[user_id]"]',/^filters\[/);}
@@ -5496,7 +5421,7 @@ ${chronoHTML}
             const auditMeta={...LogsCollector.lastAuditMeta};
             if(!auditMeta.paginationComplete) warnReport('Journal incomplet · '+(auditMeta.paginationDiagnostic||'pagination à contrôler'));
             // Étape 2b: Emails classés/rattachés à une fiche aujourd'hui.
-            loader.update(2, 15, 'Collecte des emails classés...');
+            loader.update(3, 32, 'Recherche des classements…');
             const classifiedIds=auditMeta.paginationComplete ? new Set(auditLogs.filter(log=>log.entityId&&JournalEventDictionary.classify(log).subtype==='email_classified').map(log=>String(log.entityId))) : null;
             const emailsAffected = await EmailsAffectedCollector.collect(connectedUser, loader.updateStatus, classifiedIds);
             for(const mail of emailsAffected){
@@ -5508,6 +5433,7 @@ ${chronoHTML}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Charge actuelle : toutes les tâches ouvertes affectées au collaborateur
+            loader.update(4, 45, 'Lecture des tâches ouvertes…');
             let previousTasks;
             try{
                 previousTasks=await Utils.rememberFilter(TaskListUtils.baseUrl,'select[name="tasks_filters[task_recipient]"]',/^tasks_filters\[/);
@@ -5521,13 +5447,14 @@ ${chronoHTML}
             }catch{warnReport('Vue Mes tâches non rapprochée');}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
+            loader.update(5, 58, 'Comptage des devis…');
             // Charge actuelle en devis depuis le tableau de bord
             const assignedEstimates = await EstimatesAssignmentCollector.collect(userId, loader.updateStatus);
             if(!Number.isSafeInteger(assignedEstimates.total))warnReport('Devis non vérifiés'+(assignedEstimates.reason?' · '+assignedEstimates.reason:'')+'. Sélectionnez Mes devis dans le tableau de bord.');
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Étape 3: Appels Aircall
-            loader.update(3, 20, 'Collecte des appels Aircall...');
+            loader.update(6, 70, 'Collecte des appels Aircall...');
             let aircallCalls = [];
             if (CONFIG.AIRCALL_ENABLED) {
                 try {
@@ -5540,7 +5467,7 @@ ${chronoHTML}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Étape 4: Tâches terminées
-            loader.update(4, 35, 'Collecte des tâches terminées...');
+            loader.update(7, 78, 'Collecte des tâches terminées...');
             const tasksCompleted = await TasksCompletedCollector.collect(userId, connectedUser, loader.updateStatus);
             if(previousTasks)try{
                 previousTasks.set('action','filter');
@@ -5555,20 +5482,20 @@ ${chronoHTML}
             // Étape 5: Tâches en retard
             // On dérive ce compteur de la liste exhaustive des tâches ouvertes afin
             // d'éviter deux collectes différentes qui donnaient des totaux incohérents.
-            loader.update(5, 48, 'Classement des tâches en retard...');
+            loader.update(7, 81, 'Classement des tâches en retard...');
             const tasksOverdue = pendingTasks
                 .filter(task => task.isOverdue)
                 .sort((a, b) => (b.daysOverdue || 0) - (a.daysOverdue || 0));
 
-            loader.update(6,60,'Rapprochement du journal et des dossiers…');
+            loader.update(7,84,'Rapprochement du journal et des dossiers…');
             const estimates=LogsCollector.category(auditLogs,'estimates','Devis');
             const policies=LogsCollector.category(auditLogs,'policies','Contrats');
             const claims=LogsCollector.category(auditLogs,'claims','Sinistres');
             const logs=LogsCollector.keepUsefulUniqueLogs(auditLogs);
-            loader.update(9,88,'Devis, contrats et sinistres…');
+            loader.update(7,86,'Devis, contrats et sinistres…');
 
             // Étape 10: Résolution des clients (correspondance email <-> N° client <-> nom)
-            loader.update(10, 94, 'Résolution des clients...');
+            loader.update(8, 88, 'Résolution des clients...');
             ClientResolver.reset(); // Réinitialiser pour un nouveau rapport
             const resolvedData = await ClientResolver.resolve({
                 emailsSent,
@@ -5582,7 +5509,10 @@ ${chronoHTML}
                 auditLogs
             }, loader.updateStatus);
 
-            loader.update(10, 97, 'Croisement journalisation / moteurs métier...');
+            loader.update(9, 96, 'Vérification des compteurs…');
+            const pendingEmailsCount=await PendingEmailsCollector.collect(connectedUser,loader.updateStatus);
+            const stockTime=new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
+            if(!Number.isSafeInteger(pendingEmailsCount))warnReport('Compteur des mails à traiter indisponible');
             const intelligence = JournalIntelligence.analyze({
                 auditLogs: resolvedData.auditLogs || auditLogs,
                 tasksCompleted: resolvedData.tasksCompleted,
@@ -5599,7 +5529,7 @@ ${chronoHTML}
             ReportGenerator.data = {
                 emailsSent: resolvedData.emailsSent,
                 emailsAffected: resolvedData.emailsAffected,
-                pendingEmailsCount: pendingEmailsCount, // Nombre d'emails en attente
+                pendingEmailsCount: pendingEmailsCount,stockTime, // Nombre d'emails en attente
                 assignedEstimates: assignedEstimates, // Devis actuellement assignés + répartition par état
                 aircallCalls: intelligence.aircallCalls, // Appels enrichis par contrôle journalisation
                 tasksCompleted: resolvedData.tasksCompleted,
@@ -5866,7 +5796,7 @@ ${chronoHTML}
         host.className='app_header_shortcut ltoa-report-host';
         const button=document.createElement('a');
         button.id='ltoa-daily-report-v4-btn';button.href='#';
-        button.title='Rapport d’activité · 5.10.1';
+        button.title='Rapport d’activité · 5.10.2';
         button.setAttribute('aria-label','Rapport d’activité');
         button.className=header?'ui_icon_button banner_icon':'left banner_icon';
         button.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v17h18M8 15v-4m5 4V5m5 10V8"/></svg><span class="ltoa-report-text">Rapport</span>';
