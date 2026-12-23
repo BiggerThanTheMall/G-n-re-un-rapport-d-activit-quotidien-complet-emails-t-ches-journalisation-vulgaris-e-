@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA Modulr - Rapport Quotidien
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      5.10.0
+// @version      5.10.1
 // @description  Génération automatique du rapport d’activité quotidien dans Modulr
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -1025,7 +1025,7 @@
     // COLLECTEUR D'EMAILS AFFECTÉS (v4.8.2 - POST+GET)
     // ============================================
     const EmailsAffectedCollector = {
-        async collect(connectedUser, updateLoader) {
+        async collect(connectedUser, updateLoader, classifiedIds=null) {
             const results=[], reportDate=Utils.getTodayDate();
             const MAX_PAGES=20, base='https://courtage.modulr.fr/fr/scripts/emails/emails_list.php';
             let previous, changed=false, evidence=0, rowsChecked=0;
@@ -1119,12 +1119,15 @@
                             });
                         }
                     }
+                    // Le journal couvre la journée entière, y compris les classements de messages anciens.
+                    if(classifiedIds && [...classifiedIds].every(id=>results.some(m=>m.id===id)))break;
                     const next=doc.querySelector('a[href*="?email_page='+(page+1)+'"], a[href*="&email_page='+(page+1)+'"]');
                     if(!next)break;
                     if(page===MAX_PAGES)warnReport('Mails classés · contrôle des 20 premières pages');
                     await Utils.delay(110);
                 }
-                if(rowsChecked&&!evidence)warnReport('Historique des classements non identifié');
+                if(rowsChecked&&!evidence&&(!classifiedIds||classifiedIds.size))warnReport('Historique des classements non identifié');
+                if(classifiedIds&&[...classifiedIds].some(id=>!results.some(m=>m.id===id)))warnReport('Certains classements figurent uniquement dans le journal');
             } catch(error) {
                 warnReport('Mails classés · '+error.message);
             } finally {
@@ -1381,35 +1384,30 @@
 
         async fromAll(doc,id,update) {
             // Les liens du widget « Tous » contiennent l’identifiant 0. Ne jamais en additionner les totaux.
-            const widgets=[...doc.querySelectorAll('section.dashboard_widget')].filter(s=>s.querySelector('a.ui_chart_legend_item[href*="EstimatesList.php"][href*="referent_user_id=0"]'));
-            if(widgets.length!==1)return null;
-            const scope=widgets[0],items=[],seen=new Set();
-            for(const link of scope.querySelectorAll('a.ui_chart_legend_item[href*="EstimatesList.php"]')){
-                const url=new URL(link.getAttribute('href'),location.href),key=url.searchParams.get('status');
-                if(url.origin!==location.origin||!/^\/(?:fr\/)?scripts\/estimates\/EstimatesList\.php$/i.test(url.pathname)||url.searchParams.get('referent_user_id')!=='0'||!key||seen.has(key))return null;
-                if(url.searchParams.get('no_referent')==='1')continue;
-                const label=link.querySelector('.ui_chart_legend_label')?.textContent?.trim();
-                const limit=link.querySelector('.ui_chart_legend_value')?.textContent?.replace(/\s/g,'');
-                if(!label||!/^\d+$/.test(limit||''))return null;
-                url.searchParams.set('referent_user_id',id);
-                seen.add(key);items.push({label,status:key,limit:+limit,url});
-            }
-            if(items.length!==6)return null;
+            if(!/^[1-9]\d*$/.test(id))return null;
+            // Le tableau peut être hydraté après chargement. Les liens personnels reprennent
+            // exactement les six états publiés par le composant « Mes devis ».
+            const known={pending_parts:'En attente de pièce',current:'En cours',pricing:'En tarification',pending_approval:'En attente de validation',delivered:'Remis',refused:'Refus'};
+            const items=Object.entries(known).map(([status,label])=>{
+                const url=new URL('/scripts/estimates/EstimatesList.php',location.href);
+                url.search=new URLSearchParams({status,associated_clients_user_id:'0',referent_user_id:id}).toString();
+                return {status,label,url};
+            });
             const statuses=[];
-            for(const {url,status,label,limit} of items) {
+            for(const {url,status,label} of items) {
                 update?.('Devis personnels · '+label);
                 let count=0,current=url.href,seenPages=new Set();
-                while(current && limit>0){
+                while(current){
                     if(seenPages.has(current)||seenPages.size>99)return null;
                     seenPages.add(current);
                     const page=Utils.parseHTML(await Utils.fetchPage(current));
-                    const tables=[...page.querySelectorAll('table.table_list')].filter(t=>/client/i.test(t.textContent)&&/date de demande/i.test(t.textContent));
-                    const empty=/aucun (?:devis|résultat|élément|enregistrement)|aucune donnée/i.test(page.body?.textContent||'');
-                    if(tables.length!==1){if(empty&&!count)break;return null;}
+                    const tables=[...page.querySelectorAll('table.table_list')].filter(t=>/client/i.test(t.textContent)&&/date\s+de\s+demande/i.test(t.textContent));
+                    const empty=[...page.querySelectorAll('p,td')].some(e=>/^aucun devis trouvé[.!]?$/i.test(e.textContent.trim()));
+                    if(tables.length!==1){if(empty&&!count)break;throw new Error(label+' · liste absente');}
                     const rows=[...tables[0].querySelectorAll('tr.pointer')].filter(r=>r.closest('table')===tables[0]&&r.children.length>=5);
-                    if(!rows.length&&!empty)return null;
+                    if(!rows.length&&!empty)throw new Error(label+' · lignes absentes');
                     const norm=v=>Utils.normalizeUserName(v).replace(/[^\p{L}\d]+/gu,' ').trim();
-                    if(rows.some(r=>!norm(r.children[2].textContent).includes(norm(label))))return null;
+                    if(rows.some(r=>!norm(r.children[2].textContent).includes(norm(label))))throw new Error(label+' · état incohérent');
                     count+=rows.length;
                     const next=page.querySelector('a[title="Page suivante"]:not(.disabled):not([aria-disabled="true"])');
                     if(!next || next.getAttribute('href')==='#')break;
@@ -1418,7 +1416,7 @@
                     for(const [k,v] of url.searchParams)u.searchParams.set(k,v);
                     current=u.href;
                 }
-                if(count>limit)return null;
+
                 statuses.push({status,label,count});
             }
             return {total:statuses.reduce((n,x)=>n+x.count,0),statuses,source:'listes'};
@@ -1435,9 +1433,9 @@
                 if (live) return live;
                 const html = await Utils.fetchPage('https://courtage.modulr.fr/fr/scripts/dashboard/dashboard.php');
                 const page=Utils.parseHTML(html);
-                return this.read(page,id) || await this.fromAll(page,id,updateLoader) || await this.fromAll(document,id,updateLoader) || unknown;
+                return this.read(page,id) || await this.fromAll(page,id,updateLoader) || unknown;
             } catch (error) {
-                Utils.log('Comptage des devis indisponible',error);
+                unknown.reason=String(error?.message||'').slice(0,90);
                 return unknown;
             }
         }
@@ -1458,7 +1456,8 @@
         },
 
         rows(doc) {
-            return Array.from(doc.querySelectorAll('tr')).filter(row => this.taskId(row));
+            const scope=doc.querySelector('.entity_info_block_0 table.task_list') || doc.querySelector('.entity_info_block_0') || doc;
+            return Array.from(scope.querySelectorAll('tr')).filter(row=>this.taskId(row)&&!row.closest('.entity_info_block_1'));
         },
 
         dueDate(row) {
@@ -1585,14 +1584,15 @@
                 const doc = Utils.parseHTML(html);
                 const recipient=doc.querySelector('select[name="tasks_filters[task_recipient]"]');
                 const status=doc.querySelector('select[name="tasks_filters[task_status]"]');
-                if(recipient && recipient.value!==params.get(recipient.name)) throw new Error('Filtre des tâches ignoré');
-                if(status && status.value!==params.get(status.name)) throw new Error('État des tâches ignoré');
+                if(recipient && recipient.value!==params.get(recipient.getAttribute('name'))) throw new Error('Filtre des tâches ignoré');
+                if(status && status.value!==params.get(status.getAttribute('name'))) throw new Error('État des tâches ignoré');
                 const rows = this.rows(doc);
                 if(!rows.length&&(!recipient||!/aucun|aucune|\(\s*0\s*\)/i.test(doc.body.textContent)))throw new Error('Liste de tâches non reconnue');
                 if(rows.length && !rows.some(r=>r.querySelector('.task_list_name,span.font_size_higher')))throw new Error('Colonne de tâche absente');
                 pages.push({ url: currentUrl, html, doc, rows, allRows: Array.from(doc.querySelectorAll('tr')) });
 
-                const next = this.nextPageUrl(doc, currentUrl, visited);
+                const next = this.nextPageUrl(doc.querySelector('.entity_info_block_0')||doc, currentUrl, visited);
+                if(next && page===30)throw new Error('Liste des tâches incomplète');
                 if (!next || rows.length === 0) break;
                 currentUrl = next;
                 await Utils.delay(120);
@@ -1630,6 +1630,9 @@
                     'tasks_filters[task_status]': 'finished'
                 });
                 const pages = await TaskListUtils.fetchAll(params, updateLoader, 'Tâches terminées');
+                const dates=pages.flatMap(p=>p.rows.map(r=>TaskListUtils.closeDate(r))).filter(Boolean);
+                const ymd=v=>v.split('/').reverse().join('');
+                if(dates.length>=50 && dates.every(d=>ymd(d)>=ymd(reportDate)))warnReport('Tâches clôturées · limite des 50 dernières atteinte, consulter aussi le journal');
 
                 for (const page of pages) {
                     for (const row of page.rows) {
@@ -1899,8 +1902,12 @@
                 date_d_envoi:'sent_date',expediteur:'from',objet:'subject',action:'action',lu:'read',
                 champ_personnalise:'custom_field_id',identifiant_du_champ_personnalise:'custom_field_id',
                 valeur:'value',id_du_client:'client_id',id_du_devis:'estimate_id',id_du_contrat:'policy_id',
+                derniere_mise_a_jour:'last_update',type_d_appartenance:'membership_type',groupe_parent:'parent_group_id',
+                date_de_traitement:'closing_date',adresse:'address',code_postal:'zip_code',ville:'city',
                 destinataire_des_communications_clients:'client_communications_recipient'
             };
+            if(key==='client'&&tableKey==='clients')return 'client_id';
+            if(key==='date_de_traitement'&&tableKey!=='tasks')return label;
             if (key==='date_d_echeance') return tableKey==='tasks'?'recall_date':'expiry_date';
             if (key==='etat'||key==='statut') return tableKey==='tasks'?'task_state':'status';
             if (key==='destinataire'&&/emails/.test(tableKey)) return 'to';
@@ -2086,6 +2093,10 @@
 
             // Depuis les emails affectés - on a l'email de l'expéditeur ET le nom du client affecté
             data.emailsAffected.forEach(e => {
+                if(e.clientId){
+                    searchItems.push({type:'id',value:e.clientId,source:e});
+                    return;
+                }
                 // Le client auquel c'est affecté est dans affectedTo
                 if (e.affectedTo && e.affectedTo !== 'N/A') {
                     searchItems.push({
@@ -2109,14 +2120,20 @@
             // Depuis les tâches - on a le nom du client et parfois l'ID
             data.tasksCompleted.forEach(t => {
                 if (t.clientId) {
-                    searchItems.push({ type: 'id', value: t.clientId, source: t });
+                    if(t.client&&t.client!=='Non associé'&&/^\d+$/.test(t.clientId)){
+                        const known={id:String(t.clientId),name:t.client,email:null};
+                        this.clientIndex.set(known.id,known);
+                    }else searchItems.push({ type: 'id', value: t.clientId, source: t });
                 } else if (t.client && t.client !== 'Non associé') {
                     searchItems.push({ type: 'name', value: t.client, source: t });
                 }
             });
             data.tasksOverdue.forEach(t => {
                 if (t.clientId) {
-                    searchItems.push({ type: 'id', value: t.clientId, source: t });
+                    if(t.client&&t.client!=='Non associé'&&/^\d+$/.test(t.clientId)){
+                        const known={id:String(t.clientId),name:t.client,email:null};
+                        this.clientIndex.set(known.id,known);
+                    }else searchItems.push({ type: 'id', value: t.clientId, source: t });
                 } else if (t.client && t.client !== 'Non associé') {
                     searchItems.push({ type: 'name', value: t.client, source: t });
                 }
@@ -2151,6 +2168,7 @@
 
             // 3. Effectuer les recherches
             let searchCount = 0;
+            for(const [key,item] of uniqueSearches)if(item.type==='id'&&this.clientIndex.has(String(item.value)))uniqueSearches.delete(key);
             const totalSearches = uniqueSearches.size;
 
             for (const [key, item] of uniqueSearches) {
@@ -2174,14 +2192,7 @@
                     }
 
                     if (clientInfo) {
-                        // Indexer par ID, email et nom
-                        this.clientIndex.set(clientInfo.id.toString(), clientInfo);
-                        if (clientInfo.email) {
-                            this.clientIndex.set(clientInfo.email.toLowerCase(), clientInfo);
-                        }
-                        if (clientInfo.name) {
-                            this.clientIndex.set(clientInfo.name.toLowerCase(), clientInfo);
-                        }
+                        this.rememberClient(clientInfo);
                         Utils.log(`✓ Client trouvé: ${clientInfo.name} (N° ${clientInfo.id}) - ${clientInfo.email || 'pas d\'email'}`);
                     }
                 } catch (searchError) {
@@ -2201,6 +2212,16 @@
             return data;
         },
 
+        rememberClient(info) {
+            if(!info?.id||!/^\d+$/.test(info.id)||!info.name)return;
+            this.clientIndex.set(String(info.id),info);
+            for(const label of [info.email,info.name]){
+                if(!label||/^\d+$/.test(label))continue;
+                const k=label.trim().toLowerCase(),prev=this.clientIndex.get(k);
+                if(!this.clientIndex.has(k)||String(prev?.id)===String(info.id))this.clientIndex.set(k,info);
+                else this.clientIndex.set(k,null);
+            }
+        },
         // Vérifier si c'est un email interne (LTOA, etc.)
         isInternalEmail(email) {
             if (!email) return true;
@@ -2234,7 +2255,9 @@
                 const pageTitle = doc.querySelector('title')?.textContent || '';
                 if (pageTitle.includes(' - Modulr') && !pageTitle.includes('Recherche')) {
                     // On est sur une fiche client directe
-                    return this.parseClientCard(doc, html);
+                    const found=this.parseClientCard(doc,html);
+                    const same=v=>Utils.normalizeUserName(v).split(' ').sort().join(' ');
+                    return (found&&(query.includes('@')?found.email?.toLowerCase()===query.trim().toLowerCase():same(found.name)===same(query))) ? found : null;
                 }
 
                 // Sinon, on a une liste de résultats - chercher dans le tableau
@@ -2245,54 +2268,11 @@
                     return null;
                 }
 
-                if (clientRows.length === 1) {
-                    // Un seul résultat - l'utiliser directement
-                    return this.parseClientRow(clientRows[0]);
-                }
-
-                // Plusieurs résultats - essayer de départager avec le contexte
-                Utils.log(`  ${clientRows.length} résultats, tentative de départage...`);
-
-                // Chercher le meilleur match basé sur le contexte (objet du mail)
-                let bestMatch = null;
-                let bestScore = 0;
-
-                for (const row of clientRows) {
-                    const clientInfo = this.parseClientRow(row);
-                    if (!clientInfo) continue;
-
-                    // Calculer un score de correspondance
-                    let score = 0;
-                    const contextLower = context.toLowerCase();
-                    const nameParts = clientInfo.name.toLowerCase().split(/[\s,]+/);
-
-                    for (const part of nameParts) {
-                        if (part.length > 2 && contextLower.includes(part)) {
-                            score += 10;
-                        }
-                    }
-
-                    // Si l'email correspond exactement à la recherche
-                    if (clientInfo.email && clientInfo.email.toLowerCase() === query.toLowerCase()) {
-                        score += 50;
-                    }
-
-                    if (score > bestScore) {
-                        bestScore = score;
-                        bestMatch = clientInfo;
-                    }
-                }
-
-                // Si on a trouvé un bon match, l'utiliser
-                if (bestMatch && bestScore > 0) {
-                    Utils.log(`  Meilleur match: ${bestMatch.name} (score: ${bestScore})`);
-                    return bestMatch;
-                }
-
-                // Sinon, prendre le premier résultat par défaut
-                Utils.log(`  Pas de match contexte, utilisation du premier résultat`);
-                return this.parseClientRow(clientRows[0]);
-
+                const norm=value=>Utils.normalizeUserName(value).split(' ').filter(Boolean).sort().join(' ');
+                const exact=[...clientRows].map(row=>this.parseClientRow(row)).filter(info=>info&&(
+                    query.includes('@') ? info.email?.toLowerCase()===query.trim().toLowerCase() : norm(query)===norm(info.name)));
+                const unique=new Map(exact.map(info=>[info.id,info]));
+                return unique.size===1 ? exact[0] : null;
             } catch (error) {
                 Utils.log(`Erreur recherche globale "${query}":`, error);
                 return null;
@@ -2337,34 +2317,14 @@
         },
 
         // Parser une fiche client complète
-        parseClientCard(doc, html) {
+        parseClientCard(doc, html, expectedId) {
             try {
-                // ID client - dans input hidden
-                const clientIdInput = doc.querySelector('input[name="client_id_"], input#client_id_');
-                const clientId = clientIdInput ? clientIdInput.value : null;
-
-                if (!clientId) {
-                    // Essayer depuis l'URL ou autre
-                    const match = html.match(/client_id[=:](\d+)/i);
-                    if (!match) return null;
-                }
-
-                // Nom - dans le titre de la page ou h1
-                let clientName = '';
-                const pageTitle = doc.querySelector('title')?.textContent || '';
-                const titleMatch = pageTitle.match(/^([^-]+)/);
-                if (titleMatch) {
-                    clientName = titleMatch[1].trim();
-                }
-
-                // Ou dans le h1
-                if (!clientName) {
-                    const h1 = doc.querySelector('h1.page_title');
-                    if (h1) {
-                        clientName = h1.textContent.replace(/^\s*\S+\s*/, '').trim(); // Enlever l'icône
-                    }
-                }
-
+                const clientId=doc.querySelector('input[name="client_id_"], input#client_id_')?.value || expectedId;
+                if(!clientId||!/^[1-9]\d*$/.test(clientId))return null;
+                if(expectedId&&String(clientId)!==String(expectedId))return null;
+                const clientName=(doc.querySelector('title')?.textContent||'').replace(/\s+-\s+Modulr\s*$/i,'').trim()
+                    ||doc.querySelector('h1.page_title')?.textContent?.trim();
+                if(!clientName||/^(?:Erreur|Recherche|Connexion|Accès refusé)/i.test(clientName))return null;
                 // Email - dans la vcard
                 let clientEmail = '';
                 const emailLink = doc.querySelector('.vcard a[href*="documents_send.php"]');
@@ -2381,7 +2341,7 @@
                 }
 
                 return {
-                    id: clientId || clientIdInput?.value,
+                    id: String(clientId),
                     name: clientName,
                     email: clientEmail || null
                 };
@@ -2411,7 +2371,7 @@
                 const html = await response.text();
                 const doc = Utils.parseHTML(html);
 
-                return this.parseClientCard(doc, html);
+                return this.parseClientCard(doc, html, clientId);
             } catch (error) {
                 Utils.log(`Erreur fetch client ${clientId}:`, error.message || error);
                 return null; // Ne pas propager l'erreur
@@ -2437,7 +2397,11 @@
 
             // Emails affectés - utiliser le nom de l'affectation
             data.emailsAffected.forEach(e => {
-                // D'abord essayer avec affectedTo (nom du client)
+                if (e.clientId){
+                    const info=this.getClientInfo(e.clientId);
+                    if(info)Object.assign(e,{clientName:info.name,clientEmail:info.email,clientResolved:true});
+                    return;
+                }
                 if (e.affectedTo) {
                     const clientInfo = this.getClientInfo(e.affectedTo);
                     if (clientInfo) {
@@ -2671,6 +2635,9 @@
                 return {known:!!meta,technical:false,domain,label:meaningful ? `Champ renseigné · ${meta?.label || ('#'+fieldId)}` : `Champ modifié · ${meta?.label || ('#'+fieldId)}`,subtype:'custom_value',confidence:meta?'forte':'à qualifier'};
             }
 
+            if(domain==='Tâches'&&this.normalize(this.newValue(log,'status'))==='seen'&&
+                this.normalize(this.change(log,'status')?.oldValueRaw)==='to_seen'&&fields.every(f=>['status','last_update','last_update_user_id'].includes(f)))
+                return {known:true,technical:true,domain,label:'Tâche marquée comme vue',subtype:'task_seen',confidence:'forte'};
             if (domain === 'Tâches') {
                 const eventType = this.newValue(log, 'event_type');
                 const origin = this.normalize(this.newValue(log, 'origin'));
@@ -2714,6 +2681,8 @@
                 }
                 if (has('assigned_to','assigned_by')) return {known:true,technical:false,domain,label:'Email attribué à un collaborateur',subtype:'email_assign',confidence:'forte'};
                 // Les écritures intermédiaires de composition ne sont pas des actions métiers.
+                if(log.tableKey==='sent_emails'&&has('blob_id')&&has('recipient_name','send_date')&&!has('status','action'))
+                    return {known:true,technical:true,domain,label:'Mise à jour des données du message',subtype:'email_metadata',confidence:'forte'};
                 const technicalEmailFields = new Set(['blob_id','last_update','last_update_user_id','send_date',
                     'origin','email_origin','from','sender','sender_id','to','recipient','subject',
                     'eml_message_id','uid','creation_date','creation_user_id']);
@@ -2725,6 +2694,8 @@
             }
 
             if (domain === 'GED / Documents') {
+                if(!isInsert&&!isDelete&&fields.length&&fields.every(f=>['last_update','last_update_user_id','derniere_mise_a_jour'].includes(f)))
+                    return {known:true,technical:true,domain,label:'Horodatage du document',subtype:'ged_timestamp',confidence:'forte'};
                 if (has('last_consulting_date')) return {known:true,technical:false,domain,label:'Document consulté',subtype:'ged_consult',confidence:'forte'};
                 if (this.newValue(log,'deleted')==='1' || isDelete) return {known:true,technical:false,domain,label:'Document supprimé',subtype:'ged_delete',confidence:'forte'};
                 if (has('filename','title') && !isInsert) return {known:true,technical:false,domain,label:'Document renommé',subtype:'ged_rename',confidence:'forte'};
@@ -2740,6 +2711,15 @@
                 return {known:c.subtype!=='autre'||c.kind!=='update',technical:false,domain,label:c.label,subtype:`${domain.toLowerCase()}_${c.subtype||c.kind}`,confidence:c.subtype==='autre'?'à qualifier':'forte'};
             }
 
+            if(domain==='Utilisateurs'&&has('modulrsys_news_configuration_ended')&&fields.length===1)
+                return {known:true,technical:true,domain,label:'Configuration des actualités ModulR',subtype:'news_preferences',confidence:'forte'};
+            if(this.normalize(domain)==='etiquettes'&&isInsert&&has('tag_id'))
+                return {known:true,technical:false,domain,label:'Création d’une étiquette',subtype:'tag_create',confidence:'forte'};
+            if(domain==='Clients'&&!isDelete){
+                if(isInsert)return {known:true,technical:false,domain,label:'Création de la fiche client',subtype:'client_create',confidence:'forte'};
+                if(has('type_d_appartenance','groupe_parent','parent_group_id','group_type','group_id','membership_type'))return {known:true,technical:false,domain,label:'Lien de groupe modifié',subtype:'client_group',confidence:'forte'};
+                if(has('address','adresse','zip_code','postcode','postal_code','city','ville','code_postal','phone','telephone','mobile','email'))return {known:true,technical:false,domain,label:'Coordonnées client modifiées',subtype:'client_address',confidence:'forte'};
+            }
             if (domain === 'Clients' && has('important_note')) return {known:true,technical:false,domain,label:'Note importante client modifiée',subtype:'client_important_note',confidence:'forte'};
             if (isDelete) return {known:true,technical:false,domain,label:'Suppression',subtype:'delete',confidence:'moyenne'};
             if (isInsert) return {known:false,technical:false,domain,label:'Création à classifier',subtype:'unknown_creation',confidence:'à qualifier'};
@@ -5476,6 +5456,19 @@ ${chronoHTML}
         const loader = showLoader();
 
         try {
+            // Un nouveau collaborateur doit correspondre à un unique nom complet de la liste de tâches.
+            const active=document.querySelector('.connectedUser .app_header_user_name')?.textContent?.trim();
+            if(active && !Utils.resolveUserKey(active)){
+                const key=v=>Utils.normalizeUserName(v).split(' ').filter(Boolean).sort().join(' ');
+                if(!key(active).includes(' ')) throw new Error('Nom complet du compte non reconnu');
+                const form=Utils.parseHTML(await Utils.fetchPage(TaskListUtils.baseUrl));
+                const options=[...form.querySelectorAll('select[name="tasks_filters[task_recipient]"] option')];
+                const matches=options.filter(o=>/^user_id:[1-9]\d*$/.test(o.value)&&key(o.textContent)===key(active));
+                if(matches.length!==1)throw new Error('Compte introuvable ou homonyme dans les tâches');
+                const logValue=matches[0].value.split(':')[1];
+                if(Object.values(USER_MAP).some(u=>u.logValue===logValue))throw new Error('Identifiant déjà attribué à un autre compte');
+                USER_MAP[active]={taskValue:matches[0].value,logValue,emailFilter:active};
+            }
             const connectedUser = Utils.getConnectedUser();
             const userId = Utils.getUserData(connectedUser);
             Utils.log('Utilisateur détecté:', connectedUser, userId);
@@ -5493,9 +5486,25 @@ ${chronoHTML}
             if(!Number.isSafeInteger(pendingEmailsCount))warnReport('Compteur des mails à traiter indisponible');
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
+            const journalUrl='https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
+            let previousJournal;
+            try{previousJournal=await Utils.rememberFilter(journalUrl,'select[name="filters[user_id]"]',/^filters\[/);}
+            catch{warnReport('Filtre initial du journal non identifié');}
+            const auditLogs=await LogsCollector.collect(userId,connectedUser,loader.updateStatus);
+            if(previousJournal)try{await Utils.fetchPagePost(journalUrl,previousJournal.toString());}
+            catch{warnReport('Vérifier le filtre du journal');}
+            const auditMeta={...LogsCollector.lastAuditMeta};
+            if(!auditMeta.paginationComplete) warnReport('Journal incomplet · '+(auditMeta.paginationDiagnostic||'pagination à contrôler'));
             // Étape 2b: Emails classés/rattachés à une fiche aujourd'hui.
             loader.update(2, 15, 'Collecte des emails classés...');
-            const emailsAffected = await EmailsAffectedCollector.collect(connectedUser, loader.updateStatus);
+            const classifiedIds=auditMeta.paginationComplete ? new Set(auditLogs.filter(log=>log.entityId&&JournalEventDictionary.classify(log).subtype==='email_classified').map(log=>String(log.entityId))) : null;
+            const emailsAffected = await EmailsAffectedCollector.collect(connectedUser, loader.updateStatus, classifiedIds);
+            for(const mail of emailsAffected){
+                const matches=auditLogs.filter(log=>String(log.entityId)===String(mail.id)&&JournalEventDictionary.classify(log).subtype==='email_classified');
+                const ids=new Set(matches.map(log=>JournalIntelligence.clientId(log)).filter(Boolean));
+                if(ids.size===1)mail.clientId=[...ids][0];
+                if(matches.length)mail.time=JournalIntelligence.time(matches[0])||mail.time;
+            }
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Charge actuelle : toutes les tâches ouvertes affectées au collaborateur
@@ -5514,7 +5523,7 @@ ${chronoHTML}
 
             // Charge actuelle en devis depuis le tableau de bord
             const assignedEstimates = await EstimatesAssignmentCollector.collect(userId, loader.updateStatus);
-            if(!Number.isSafeInteger(assignedEstimates.total))warnReport('Devis non vérifiés. Sélectionnez Mes devis dans le tableau de bord.');
+            if(!Number.isSafeInteger(assignedEstimates.total))warnReport('Devis non vérifiés'+(assignedEstimates.reason?' · '+assignedEstimates.reason:'')+'. Sélectionnez Mes devis dans le tableau de bord.');
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Étape 3: Appels Aircall
@@ -5533,7 +5542,13 @@ ${chronoHTML}
             // Étape 4: Tâches terminées
             loader.update(4, 35, 'Collecte des tâches terminées...');
             const tasksCompleted = await TasksCompletedCollector.collect(userId, connectedUser, loader.updateStatus);
-            if(previousTasks)try{await Utils.fetchPage(TaskListUtils.baseUrl+'?'+previousTasks.toString());}
+            if(previousTasks)try{
+                previousTasks.set('action','filter');
+                const prior=Utils.parseHTML(await Utils.fetchPagePost(TaskListUtils.baseUrl,previousTasks.toString()));
+                for(const name of ['tasks_filters[task_recipient]','tasks_filters[task_status]']){
+                    if(prior.querySelector('select[name="'+name+'"]')?.value!==previousTasks.get(name))throw new Error('Filtres différents');
+                }
+            }
             catch{warnReport('Vérifier les filtres de la liste de tâches');}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
@@ -5546,15 +5561,6 @@ ${chronoHTML}
                 .sort((a, b) => (b.daysOverdue || 0) - (a.daysOverdue || 0));
 
             loader.update(6,60,'Rapprochement du journal et des dossiers…');
-            const journalUrl='https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
-            let previousJournal;
-            try{previousJournal=await Utils.rememberFilter(journalUrl,'select[name="filters[user_id]"]',/^filters\[/);}
-            catch{warnReport('Filtre initial du journal non identifié');}
-            const auditLogs=await LogsCollector.collect(userId,connectedUser,loader.updateStatus);
-            if(previousJournal)try{await Utils.fetchPagePost(journalUrl,previousJournal.toString());}
-            catch{warnReport('Vérifier le filtre du journal');}
-            const auditMeta={...LogsCollector.lastAuditMeta};
-            if(!auditMeta.paginationComplete) warnReport('Journal incomplet · '+(auditMeta.paginationDiagnostic||'pagination à contrôler'));
             const estimates=LogsCollector.category(auditLogs,'estimates','Devis');
             const policies=LogsCollector.category(auditLogs,'policies','Contrats');
             const claims=LogsCollector.category(auditLogs,'claims','Sinistres');
@@ -5847,12 +5853,12 @@ ${chronoHTML}
         if(!document.getElementById('ltoa-report-nav-css')){
             const style=document.createElement('style'); style.id='ltoa-report-nav-css';
             style.textContent=[
-                '#main-header-nav .ltoa-report-host{display:inline-flex;align-items:center;margin-inline-start:5px;flex-shrink:0}',
-                '#main-header-nav #ltoa-daily-report-v4-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-width:32px;width:auto;height:32px;line-height:1;padding:0 10px;color:inherit;background:rgba(255,255,255,.115);border:1px solid rgba(255,255,255,.33);border-radius:8px;font-family:inherit;font-weight:600;font-size:13px;text-decoration:none;transition:background .15s}',
+                '#main-header-nav .ltoa-report-host{display:inline-flex;align-items:center;margin-inline-start:8px;flex:0 0 auto;width:max-content!important;min-width:max-content;white-space:nowrap}',
+                '#main-header-nav #ltoa-daily-report-v4-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-width:100px!important;width:max-content!important;flex:0 0 auto;height:32px;line-height:1;padding:0 10px;color:inherit;background:rgba(255,255,255,.115);border:1px solid rgba(255,255,255,.33);border-radius:8px;font-family:inherit;font-weight:600;font-size:13px;text-decoration:none;transition:background .15s}',
                 '#main-header-nav #ltoa-daily-report-v4-btn svg{width:16px;height:16px;flex:none}',
                 '#main-header-nav #ltoa-daily-report-v4-btn:is(:hover,:focus-visible){background:rgba(255,255,255,.24);outline:2px solid currentColor;outline-offset:1px}',
                 '#main-header-nav #ltoa-daily-report-v4-btn[aria-busy=true]{opacity:.64;cursor:progress}',
-                '@media(max-width:1130px){#main-header-nav #ltoa-daily-report-v4-btn{padding:0 7px}#ltoa-daily-report-v4-btn .ltoa-report-text{display:none}}'
+                '@media(max-width:1130px){#main-header-nav #ltoa-daily-report-v4-btn{width:32px!important;min-width:32px!important;padding:0 7px}#ltoa-daily-report-v4-btn .ltoa-report-text{display:none}}'
             ].join('');
             document.head.append(style);
         }
@@ -5860,7 +5866,7 @@ ${chronoHTML}
         host.className='app_header_shortcut ltoa-report-host';
         const button=document.createElement('a');
         button.id='ltoa-daily-report-v4-btn';button.href='#';
-        button.title='Rapport d’activité · 5.10.0';
+        button.title='Rapport d’activité · 5.10.1';
         button.setAttribute('aria-label','Rapport d’activité');
         button.className=header?'ui_icon_button banner_icon':'left banner_icon';
         button.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v17h18M8 15v-4m5 4V5m5 10V8"/></svg><span class="ltoa-report-text">Rapport</span>';
