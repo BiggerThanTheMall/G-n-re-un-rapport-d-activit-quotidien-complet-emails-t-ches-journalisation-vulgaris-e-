@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA Modulr - Rapport Quotidien
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      5.9.7
+// @version      5.10.0
 // @description  Génération automatique du rapport d’activité quotidien dans Modulr
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -36,10 +36,10 @@
         // 5. Copier l'URL générée et la coller ici :
         TEAMS_WEBHOOK_URL: '',
 
-        DEBUG: true,
-        DELAY_BETWEEN_REQUESTS: 600,
-        DELAY_EMAIL_BODY: 800,
-        MAX_PAGES_TO_CHECK: 10,
+        DEBUG: false,
+        DELAY_BETWEEN_REQUESTS: 240,
+        DELAY_EMAIL_BODY: 260,
+        MAX_PAGES_TO_CHECK: 100,
 
         // Configuration Aircall
         AIRCALL_ENABLED: true,
@@ -653,8 +653,10 @@
                 GM_xmlhttpRequest({
                     method: 'GET',
                     url: url,
+                    timeout: 35000,
+                    ontimeout: () => reject(new Error('Délai de réponse dépassé')),
                     onload: (response) => {
-                        if (response.status === 200) {
+                        if (response.status === 200 && (!response.finalUrl || new URL(response.finalUrl,url).origin===location.origin) && !/<input[^>]*type=["']password["']/i.test(response.responseText||'')) {
                             resolve(response.responseText);
                         } else {
                             reject(new Error(`HTTP ${response.status}`));
@@ -665,18 +667,36 @@
             });
         },
 
+        rememberFilter: async (url, selector, pattern) => {
+            const page=Utils.parseHTML(await Utils.fetchPage(url));
+            const form=page.querySelector(selector)?.closest('form');
+            if(!form)throw new Error('Formulaire de filtre introuvable');
+            const fields=new URLSearchParams();
+            for(const e of form.querySelectorAll('input[name],select[name]')){
+                const name=e.getAttribute('name');
+                if(!pattern.test(name)||e.disabled||e.type==='password')continue;
+                if(e.matches('input[type="checkbox"],input[type="radio"]')&&!e.checked)continue;
+                if(e.matches('select[multiple]')){
+                    for(const option of e.options)if(option.selected)fields.append(name,option.value);
+                }else fields.append(name,e.value);
+            }
+            return fields;
+        },
+
         // Requête POST (pour les formulaires comme UsersLogsList)
         fetchPagePost: (url, data) => {
             return new Promise((resolve, reject) => {
                 GM_xmlhttpRequest({
                     method: 'POST',
                     url: url,
+                    timeout: 35000,
+                    ontimeout: () => reject(new Error('Délai de réponse dépassé')),
                     headers: {
                         'Content-Type': 'application/x-www-form-urlencoded'
                     },
                     data: data,
                     onload: (response) => {
-                        if (response.status === 200) {
+                        if (response.status === 200 && (!response.finalUrl || new URL(response.finalUrl,url).origin===location.origin) && !/<input[^>]*type=["']password["']/i.test(response.responseText||'')) {
                             resolve(response.responseText);
                         } else {
                             reject(new Error(`HTTP ${response.status}`));
@@ -831,7 +851,7 @@
                     Utils.log(`Page ${currentPage}: ${emailRows.length} emails trouvés`);
 
                     if (emailRows.length === 0) {
-                        Utils.log('Aucun email trouvé, fin de la collecte');
+                        if(!/Emails envoyés\s*\(0\)/i.test(doc.body?.textContent||''))warnReport('Liste des mails envoyés non reconnue');
                         hasMorePages = false;
                         break;
                     }
@@ -873,6 +893,7 @@
                                 // ID de l'email
                                 const emailId = dateCell.getAttribute('data-sent_email_id');
 
+                                if(!emailId || results.some(e=>e.id===emailId))continue;
                                 // 3ème cellule = Destinataire (index 2)
                                 const toCell = cells[2];
                                 const toSpan = toCell.querySelector('span.middle_fade');
@@ -929,7 +950,7 @@
 
                 Utils.log(`Total: ${results.length} emails envoyés pour le ${reportDate}`);
             } catch (error) {
-                Utils.log('Erreur collecte emails envoyés:', error);
+                warnReport('Mails envoyés partiels');
             }
 
             return results;
@@ -1005,51 +1026,27 @@
     // ============================================
     const EmailsAffectedCollector = {
         async collect(connectedUser, updateLoader) {
-            console.log('%c=== COLLECTE EMAILS AFFECTÉS (v4.8.2) ===', 'background: #4CAF50; color: white; padding: 5px;');
-            console.log('Utilisateur connecté:', connectedUser);
-            const results = [];
-            const reportDate = Utils.getTodayDate();
-            console.log('Date du rapport:', reportDate);
-
-            const MAX_PAGES = 20;
-
+            const results=[], reportDate=Utils.getTodayDate();
+            const MAX_PAGES=20, base='https://courtage.modulr.fr/fr/scripts/emails/emails_list.php';
+            let previous, changed=false, evidence=0, rowsChecked=0;
             try {
-                // 1. POST pour activer le filtre
-                updateLoader('Activation filtre emails...');
-                await fetch('https://courtage.modulr.fr/fr/scripts/emails/emails_list.php', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: 'action=filter&emails_filters%5Bshow_associated_emails%5D=1&mailbox_id=all',
-                    credentials: 'include'
-                });
-                console.log('Filtre activé');
-
-                // 2. GET toutes les pages en parallèle
-                updateLoader(`Emails affectés - Pages 1-${MAX_PAGES}...`);
-
-                const promises = [];
-                for (let page = 1; page <= MAX_PAGES; page++) {
-                    promises.push(
-                        fetch(`https://courtage.modulr.fr/fr/scripts/emails/emails_list.php?email_page=${page}`, {
-                            credentials: 'include'
-                        })
-                        .then(r => r.text())
-                        .then(html => ({ page, html }))
-                        .catch(err => ({ page, html: '', error: err }))
-                    );
-                }
-
-                const responses = await Promise.all(promises);
-
-                // 3. Traiter les résultats (triés par page)
-                responses.sort((a, b) => a.page - b.page);
-
-                for (const { page, html, error } of responses) {
-                    if (error || !html) continue;
-
-                    const doc = Utils.parseHTML(html);
-                    const emailRows = doc.querySelectorAll('tr[id^="e_main_"]');
-
+                previous=await Utils.rememberFilter(base,'select[name="assigned_to"]',/^(?:emails_filters\[|assigned_to$|mailbox_id$)/);
+                previous.set('action','filter');
+                const q=new URLSearchParams({'action':'filter','emails_filters[show_associated_emails]':'1','mailbox_id':'all'});
+                updateLoader('Lecture des classements de la boîte…');
+                changed=true;
+                await Utils.fetchPagePost(base,q.toString());
+                const fingerprints=new Set();
+                for(let page=1;page<=MAX_PAGES;page++){
+                    updateLoader('Classements · page '+page);
+                    const doc=Utils.parseHTML(await Utils.fetchPage(base+'?email_page='+page));
+                    if(!doc.querySelector('input[name="emails_filters[show_associated_emails]"]')?.checked)throw new Error('Filtre des mails traités inactif');
+                    const emailRows=[...doc.querySelectorAll('tr[id^="e_main_"]')];
+                    if(!emailRows.length)break;
+                    const key=emailRows.map(r=>r.id).join(',');
+                    if(fingerprints.has(key))throw new Error('Pagination des mails répétée');
+                    fingerprints.add(key);
+                    rowsChecked+=emailRows.length;
                     for (const row of emailRows) {
                         const emailId = row.id.replace('e_main_', '');
 
@@ -1063,9 +1060,9 @@
                         if (!connectedUserKey) continue;
 
                         const affectationEvents = [];
-                        const hiddenSpans = row.querySelectorAll('span.hidden');
+                        const hiddenSpans = row.querySelectorAll('span.hidden, .email_association_history, [title*="Affecté à"]');
                         for (const span of hiddenSpans) {
-                            const txt = (span.textContent || '').replace(/\s+/g, ' ').trim();
+                            const txt = (span.title || span.textContent || '').replace(/\s+/g, ' ').trim();
                             const regex = /Affecté\s+à\s+(.+?)\s+par\s+(.+?)\s+le\s+(\d{2}\/\d{2}\/\d{4})/gi;
                             let match;
                             while ((match = regex.exec(txt)) !== null) {
@@ -1079,6 +1076,7 @@
 
                         // On compte ce mail si AU MOINS UNE affectation à une fiche
                         // a été effectuée par le collaborateur le jour du rapport.
+                        evidence+=affectationEvents.length;
                         const matchingEvent = affectationEvents.find(event =>
                             event.date === reportDate &&
                             Utils.resolveUserKey(event.by) === connectedUserKey
@@ -1119,16 +1117,20 @@
                                 affectedTo: affectedTo,
                                 hasAttachment: !!row.querySelector('.fa-paperclip')
                             });
-                            console.log(`%c  ✓ Page ${page}: ${emailId} → ${affectedTo}`, 'color: #4CAF50');
                         }
                     }
+                    const next=doc.querySelector('a[href*="?email_page='+(page+1)+'"], a[href*="&email_page='+(page+1)+'"]');
+                    if(!next)break;
+                    if(page===MAX_PAGES)warnReport('Mails classés · contrôle des 20 premières pages');
+                    await Utils.delay(110);
                 }
-
-                console.log(`%c=== RÉSULTAT: ${results.length} emails ===`, 'background: #4CAF50; color: white; padding: 5px;');
-            } catch (error) {
-                console.error('Erreur collecte emails affectés:', error);
+                if(rowsChecked&&!evidence)warnReport('Historique des classements non identifié');
+            } catch(error) {
+                warnReport('Mails classés · '+error.message);
+            } finally {
+                if(changed)try{await Utils.fetchPagePost(base,previous.toString());}
+                catch{warnReport('Vérifier le filtre Traités de la boîte');}
             }
-
             return results;
         }
     };
@@ -1153,7 +1155,7 @@
                 const connectedUserKey = Utils.resolveUserKey(connectedUser);
                 if (!connectedUserKey) {
                     Utils.log('Utilisateur non reconnu pour le compteur emails:', connectedUser);
-                    return 0;
+                    return null;
                 }
 
                 const url = 'https://courtage.modulr.fr/fr/scripts/emails/emails_list.php?email_page=1';
@@ -1182,10 +1184,10 @@
                 }
 
                 Utils.log('Compteur email utilisateur introuvable pour:', connectedUser);
-                return 0;
+                return null;
             } catch (error) {
                 Utils.log('Erreur collecte emails en attente:', error);
-                return 0;
+                return null;
             }
         }
     };
@@ -1377,6 +1379,52 @@
             return {total:values.reduce((sum,s)=>sum+s.count,0), statuses:values};
         },
 
+        async fromAll(doc,id,update) {
+            // Les liens du widget « Tous » contiennent l’identifiant 0. Ne jamais en additionner les totaux.
+            const widgets=[...doc.querySelectorAll('section.dashboard_widget')].filter(s=>s.querySelector('a.ui_chart_legend_item[href*="EstimatesList.php"][href*="referent_user_id=0"]'));
+            if(widgets.length!==1)return null;
+            const scope=widgets[0],items=[],seen=new Set();
+            for(const link of scope.querySelectorAll('a.ui_chart_legend_item[href*="EstimatesList.php"]')){
+                const url=new URL(link.getAttribute('href'),location.href),key=url.searchParams.get('status');
+                if(url.origin!==location.origin||!/^\/(?:fr\/)?scripts\/estimates\/EstimatesList\.php$/i.test(url.pathname)||url.searchParams.get('referent_user_id')!=='0'||!key||seen.has(key))return null;
+                if(url.searchParams.get('no_referent')==='1')continue;
+                const label=link.querySelector('.ui_chart_legend_label')?.textContent?.trim();
+                const limit=link.querySelector('.ui_chart_legend_value')?.textContent?.replace(/\s/g,'');
+                if(!label||!/^\d+$/.test(limit||''))return null;
+                url.searchParams.set('referent_user_id',id);
+                seen.add(key);items.push({label,status:key,limit:+limit,url});
+            }
+            if(items.length!==6)return null;
+            const statuses=[];
+            for(const {url,status,label,limit} of items) {
+                update?.('Devis personnels · '+label);
+                let count=0,current=url.href,seenPages=new Set();
+                while(current && limit>0){
+                    if(seenPages.has(current)||seenPages.size>99)return null;
+                    seenPages.add(current);
+                    const page=Utils.parseHTML(await Utils.fetchPage(current));
+                    const tables=[...page.querySelectorAll('table.table_list')].filter(t=>/client/i.test(t.textContent)&&/date de demande/i.test(t.textContent));
+                    const empty=/aucun (?:devis|résultat|élément|enregistrement)|aucune donnée/i.test(page.body?.textContent||'');
+                    if(tables.length!==1){if(empty&&!count)break;return null;}
+                    const rows=[...tables[0].querySelectorAll('tr.pointer')].filter(r=>r.closest('table')===tables[0]&&r.children.length>=5);
+                    if(!rows.length&&!empty)return null;
+                    const norm=v=>Utils.normalizeUserName(v).replace(/[^\p{L}\d]+/gu,' ').trim();
+                    if(rows.some(r=>!norm(r.children[2].textContent).includes(norm(label))))return null;
+                    count+=rows.length;
+                    const next=page.querySelector('a[title="Page suivante"]:not(.disabled):not([aria-disabled="true"])');
+                    if(!next || next.getAttribute('href')==='#')break;
+                    const u=new URL(next.getAttribute('href'),current);
+                    if(u.origin!==url.origin||!u.pathname.endsWith('/EstimatesList.php')||!u.searchParams.has('page'))return null;
+                    for(const [k,v] of url.searchParams)u.searchParams.set(k,v);
+                    current=u.href;
+                }
+                if(count>limit)return null;
+                statuses.push({status,label,count});
+            }
+            return {total:statuses.reduce((n,x)=>n+x.count,0),statuses,source:'listes'};
+        },
+
+
         async collect(userId, updateLoader) {
             const unknown = { total:null, statuses:[], unavailable:true };
             const id = String(userId?.logValue || '').trim();
@@ -1386,7 +1434,8 @@
                 const live = this.read(document,id);
                 if (live) return live;
                 const html = await Utils.fetchPage('https://courtage.modulr.fr/fr/scripts/dashboard/dashboard.php');
-                return this.read(Utils.parseHTML(html),id) || unknown;
+                const page=Utils.parseHTML(html);
+                return this.read(page,id) || await this.fromAll(page,id,updateLoader) || await this.fromAll(document,id,updateLoader) || unknown;
             } catch (error) {
                 Utils.log('Comptage des devis indisponible',error);
                 return unknown;
@@ -1432,6 +1481,14 @@
             return '';
         },
 
+        closeDate(row) {
+            const badge=row.querySelector('.status_badge');
+            const label=badge?.querySelector('.status_badge_label')?.textContent?.trim()||'';
+            if(label && !/^(?:terminée?|achevée?|clôturée?)$/i.test(label))return '';
+            const title=badge?.getAttribute('title')||badge?.getAttribute('oldtitle')||'';
+            return title.match(/(?:terminée?|achevée?|clôturée?)\s+le\s+(\d{2}\/\d{2}\/\d{4})/i)?.[1]||'';
+        },
+
         audit(row) {
             const hidden = row.querySelector('.hidden');
             const raw = hidden ? ((hidden.textContent || '') + ' ' + (hidden.innerHTML || '')) : '';
@@ -1462,13 +1519,21 @@
             const label = row.querySelector('.status_badge_label')?.textContent?.trim();
             if (/^(terminée?|annulée?|clôturée?)$/i.test(label || '')) return false;
             if (/^en retard$/i.test(label || '')) return true;
+            if (/^(à faire|en cours)$/i.test(label || '')) return false;
             const byStyle = row.classList.contains('task_late_background_color') ||
                 !!row.querySelector('.task_late_icon, .task_late_divider, .fa-exclamation-triangle, .task_overdue');
             return byStyle || TasksOverdueCollector.calculateDaysOverdue(dueDate) > 0;
         },
 
         nextPageUrl(doc, currentUrl, visited) {
-            const links = Array.from(doc.querySelectorAll('a[href]'));
+            const links = Array.from(doc.querySelectorAll('a[href]')).filter(a=>{
+                if(a.matches('.disabled,[aria-disabled="true"]'))return false;
+                try{
+                    const url=new URL(a.getAttribute('href'),currentUrl);
+                    return url.origin===location.origin && url.pathname===new URL(currentUrl).pathname &&
+                        [...url.searchParams].some(([k,v])=>/page/i.test(k)&&/^\d+$/.test(v)&&Number(v)>Number(new URL(currentUrl).searchParams.get(k)||1));
+                }catch{return false;}
+            });
             const direct = links.find(a => {
                 const hint = [
                     a.getAttribute('rel') || '',
@@ -1518,7 +1583,13 @@
                 if (typeof updateLoader === 'function') updateLoader(`${label} - page ${page}...`);
                 const html = await Utils.fetchPage(currentUrl);
                 const doc = Utils.parseHTML(html);
+                const recipient=doc.querySelector('select[name="tasks_filters[task_recipient]"]');
+                const status=doc.querySelector('select[name="tasks_filters[task_status]"]');
+                if(recipient && recipient.value!==params.get(recipient.name)) throw new Error('Filtre des tâches ignoré');
+                if(status && status.value!==params.get(status.name)) throw new Error('État des tâches ignoré');
                 const rows = this.rows(doc);
+                if(!rows.length&&(!recipient||!/aucun|aucune|\(\s*0\s*\)/i.test(doc.body.textContent)))throw new Error('Liste de tâches non reconnue');
+                if(rows.length && !rows.some(r=>r.querySelector('.task_list_name,span.font_size_higher')))throw new Error('Colonne de tâche absente');
                 pages.push({ url: currentUrl, html, doc, rows, allRows: Array.from(doc.querySelectorAll('tr')) });
 
                 const next = this.nextPageUrl(doc, currentUrl, visited);
@@ -1566,11 +1637,9 @@
                         if (!taskId || seen.has(taskId)) continue;
 
                         const audit = TaskListUtils.audit(row);
-                        const fallbackDate = TaskListUtils.dueDate(row).match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || '';
-                        const completedDate = audit.lastModifiedDate || fallbackDate;
-
-                        // Une tâche "finished" doit être rattachée au jour où elle a été
-                        // clôturée/modifiée, pas à sa date d'échéance.
+                        const completedDate = TaskListUtils.closeDate(row);
+                        if (!completedDate) { warnReport('Date de clôture absente sur certaines tâches'); continue; }
+                        const sameDay=audit.lastModifiedDate===completedDate;
                         if (completedDate !== reportDate) continue;
                         seen.add(taskId);
 
@@ -1592,9 +1661,9 @@
                             clientId: clientLink ? (clientLink.href.match(/id=(\d+)/) || [])[1] : null,
                             assignedTo: connectedUser,
                             completedDate,
-                            time: audit.lastModifiedTime || '',
-                            closedTime: audit.lastModifiedTime || '',
-                            closedBy: audit.lastModifiedBy || connectedUser,
+                            time: sameDay ? audit.lastModifiedTime : '',
+                            closedTime: sameDay ? audit.lastModifiedTime : '',
+                            closedBy: sameDay ? audit.lastModifiedBy : '',
                             createdBy: audit.createdBy || '',
                             createdDate: audit.createdDate || '',
                             isPriority: !!row.querySelector('.fa-exclamation'),
@@ -1606,7 +1675,7 @@
                 results.sort((a, b) => String(a.closedTime || '').localeCompare(String(b.closedTime || '')));
                 Utils.log(`Total: ${results.length} tâches clôturées le ${reportDate}`);
             } catch (error) {
-                Utils.log('Erreur collecte tâches terminées:', error);
+                warnReport('Tâches terminées indisponibles');
             }
 
             return results;
@@ -1652,7 +1721,7 @@
             try {
                 const params = new URLSearchParams({
                     'tasks_filters[task_recipient]': userId.taskValue,
-                    'tasks_filters[task_status]': ''
+                    'tasks_filters[task_status]': 'not_finished'
                 });
                 const pages = await TaskListUtils.fetchAll(params, updateLoader, 'Tâches à traiter');
 
@@ -1684,7 +1753,7 @@
 
                 Utils.log(`${results.length} tâches actuellement à traiter trouvées sur ${pages.length} page(s)`);
             } catch (error) {
-                Utils.log('Erreur comptage tâches à traiter:', error);
+                warnReport('Tâches à traiter indisponibles');
             }
             return results;
         }
@@ -1796,19 +1865,8 @@
 
             const dueDate = new Date(year, month, day);
 
-            // Utiliser la date du rapport pour calculer le retard
-            let reportDate;
-            if (SELECTED_REPORT_DATE) {
-                const rParts = SELECTED_REPORT_DATE.split('/');
-                reportDate = new Date(parseInt(rParts[2]), parseInt(rParts[1]) - 1, parseInt(rParts[0]));
-            } else {
-                reportDate = new Date();
-            }
-            reportDate.setHours(0, 0, 0, 0);
-
-            const diffTime = reportDate - dueDate;
-            const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
+            const now=new Date();
+            const diffDays=(Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())-Date.UTC(year,month,day))/86400000;
             return diffDays > 0 ? diffDays : 0;
         }
     };
@@ -1818,352 +1876,144 @@
     // ============================================
     const LogsCollector = {
         // Collecter les logs pour une table spécifique AVEC PAGINATION
-        async collectByTable(userId, today, tableName, tableLabel, updateLoader) {
-            const results = [];
-            let currentPage = 1;
-            let hasMorePages = true;
-            const pageFingerprints = new Set();
-
-            try {
-                while (hasMorePages) {
-                    if (updateLoader) updateLoader(`${tableLabel} - Page ${currentPage}...`);
-
-                    const baseUrl = 'https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
-                    const params = new URLSearchParams();
-                    params.append('mcut', '');
-                    params.append('filters[user_id]', userId.logValue);
-                    params.append('filters[user_log_date]', today);
-                    params.append('filters[table]', tableName);
-                    params.append('page', currentPage); // PAGINATION
-
-                    Utils.log(`POST ${tableLabel} page ${currentPage}: ${baseUrl}`);
-
-                    const html = await Utils.fetchPagePost(baseUrl, params.toString());
-                    const doc = Utils.parseHTML(html);
-
-                    const noResult = html.includes('Aucun résultat') || html.includes('aucun résultat');
-                    if (noResult && currentPage === 1) {
-                        Utils.log(`Aucun résultat pour ${tableLabel}`);
-                        break;
-                    }
-
-                    const tableEl = doc.querySelector('table.table_list');
-                    if (!tableEl) {
-                        Utils.log(`Pas de tableau pour ${tableLabel} page ${currentPage}`);
-                        break;
-                    }
-
-                    const rows = tableEl.querySelectorAll('tr');
-                    Utils.log(`Page ${currentPage}: ${rows.length} lignes pour ${tableLabel}`);
-
-                    const fingerprint = Array.from(rows)
-                        .filter(row => row.classList.contains('color_grey_3'))
-                        .slice(0, 5)
-                        .map(row => row.textContent.replace(/\s+/g, ' ').trim())
-                        .join('|');
-                    if (fingerprint && pageFingerprints.has(fingerprint)) {
-                        Utils.log(`Page ${currentPage} identique à une page précédente : arrêt sécurisé.`);
-                        break;
-                    }
-                    if (fingerprint) pageFingerprints.add(fingerprint);
-
-                    // Compter les entrées ajoutées sur cette page
-                    let entriesThisPage = 0;
-                    let currentEntry = null;
-
-                    for (const row of rows) {
-                        const cells = row.querySelectorAll('td');
-                        const isHeaderRow = row.classList.contains('color_grey_3') &&
-                                           row.classList.contains('no_hover_background') &&
-                                           cells.length === 6;
-
-                        if (isHeaderRow) {
-                            if (currentEntry) {
-                                results.push(currentEntry);
-                                entriesThisPage++;
-                            }
-
-                            const actionRaw = cells[1]?.textContent?.trim() || '';
-                            if (actionRaw && (actionRaw.includes('Insertion') || actionRaw.includes('Mise à jour') || actionRaw.includes('Suppression'))) {
-                                currentEntry = {
-                                    user: cells[0]?.textContent?.trim() || 'N/A',
-                                    actionRaw: actionRaw,
-                                    action: this.translateAction(actionRaw),
-                                    date: cells[2]?.textContent?.trim() || 'N/A',
-                                    tableRaw: cells[3]?.textContent?.trim() || 'N/A',
-                                    table: tableLabel,
-                                    entityId: cells[4]?.textContent?.trim() || 'N/A',
-                                    entityName: cells[5]?.textContent?.trim() || 'N/A',
-                                    clientName: null,
-                                    category: tableName,
-                                    changes: []
-                                };
-                            } else {
-                                currentEntry = null;
-                            }
-                        }
-                        else if (currentEntry && cells.length >= 2) {
-                            const redCell = row.querySelector('.background_light_red');
-                            const greenCell = row.querySelector('.background_light_green');
-
-                            if (redCell || greenCell) {
-                                const fieldSpan = cells[0]?.querySelector('span.high_margin_left');
-                                const fieldRaw = fieldSpan?.textContent?.trim() || cells[0]?.textContent?.trim() || '';
-                                const systemFields = ['last_update', 'last_update_user_id', 'creation_date', 'creation_user_id',
-                                                      'estimate_id', 'policy_id', 'claim_id', 'office_id', 'firm_id', 'bank_account_id'];
-
-                                if (fieldRaw && !systemFields.includes(fieldRaw)) {
-                                    currentEntry.changes.push({
-                                        fieldRaw: fieldRaw,
-                                        field: Utils.translateField(fieldRaw),
-                                        oldValueRaw: redCell?.textContent?.trim() || '-',
-                                        oldValue: Utils.translateValue(redCell?.textContent?.trim() || '-'),
-                                        newValueRaw: greenCell?.textContent?.trim() || '-',
-                                        newValue: Utils.translateValue(greenCell?.textContent?.trim() || '-')
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    if (currentEntry) {
-                        results.push(currentEntry);
-                        entriesThisPage++;
-                    }
-
-                    Utils.log(`Page ${currentPage}: ${entriesThisPage} entrées ajoutées pour ${tableLabel}`);
-
-                    // Vérifier s'il y a une page suivante
-                    const nextPageLink = doc.querySelector('a[href*="page=' + (currentPage + 1) + '"]') ||
-                                        doc.querySelector('.pagination a.next') ||
-                                        doc.querySelector('a[title="Page suivante"]');
-
-                    // Si moins de 50 entrées, probablement dernière page
-                    if (entriesThisPage < 50 && !nextPageLink) {
-                        hasMorePages = false;
-                    } else if (entriesThisPage === 0) {
-                        hasMorePages = false;
-                    } else {
-                        currentPage++;
-                        await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
-                    }
-                }
-
-                Utils.log(`Total ${results.length} entrées pour ${tableLabel}`);
-
-            } catch (error) {
-                Utils.log(`Erreur collecte logs ${tableName}:`, error);
-            }
-
-            return results;
+        // Lecture sémantique de la présentation 2027.1 et de la table historique.
+        clean(node) {
+            return String(node?.textContent || '').replace(/\s+/g,' ').trim();
+        },
+        fieldCode(cell, tableKey) {
+            const field = cell.querySelector('.users_logs_field_label,span.high_margin_left');
+            const label = this.clean(field || cell);
+            const tech = [...cell.querySelectorAll('.users_logs_field_name,.users_logs_field_code,.users_logs_field_key,.users_logs_field_raw,code,.hidden')].map(e=>this.clean(e).replace(/^[\[(]|[\])]$/g,'')).find(s=>/^[a-z][a-z0-9_]*$/.test(s));
+            if (tech) return tech;
+            if (/^[a-z][a-z0-9_]*$/.test(label)) return label;
+            const key = JournalEventDictionary.normalize(label);
+            const aliases = {
+                etat_du_devis:'status',statut_du_devis:'status',etat_du_contrat:'status',statut_du_contrat:'status',
+                etat_du_sinistre:'status',referent_du_devis:'referent_user_id',referent_du_contrat:'referent_user_id',
+                referent_du_sinistre:'referent_user_id',referent:'referent_user_id',type_de_devis:'product_type_id',
+                type_de_contrat:'product_type_id',type_de_produit:'product_type_id',produit:'product_id',compagnie:'company_id',
+                client:'client_id',devis:'estimate_id',contrat:'policy_id',sinistre:'claim_id',apporteur:'producer_id',
+                contact:'contact_id',dossier:'folder_id',prime_totale:'total_amount',date_de_cloture:'closing_date',
+                date_de_fin_de_tache:'closing_date',date_de_rappel:'recall_date',date_prevue:'recall_date',
+                etat_de_la_tache:'task_state',type_d_entree:'event_type',type_d_evenement:'event_type',
+                date_d_envoi:'sent_date',expediteur:'from',objet:'subject',action:'action',lu:'read',
+                champ_personnalise:'custom_field_id',identifiant_du_champ_personnalise:'custom_field_id',
+                valeur:'value',id_du_client:'client_id',id_du_devis:'estimate_id',id_du_contrat:'policy_id',
+                destinataire_des_communications_clients:'client_communications_recipient'
+            };
+            if (key==='date_d_echeance') return tableKey==='tasks'?'recall_date':'expiry_date';
+            if (key==='etat'||key==='statut') return tableKey==='tasks'?'task_state':'status';
+            if (key==='destinataire'&&/emails/.test(tableKey)) return 'to';
+            if (key==='description'&&tableKey==='tasks') return 'notes';
+            const reverse=Object.keys(TRANSLATIONS.fields).filter(k=>JournalEventDictionary.normalize(TRANSLATIONS.fields[k])===key);
+            return aliases[key] || (reverse.length===1 ? reverse[0] : label);
         },
 
-        async collect(userId, connectedUser, updateLoader) {
-            Utils.log('Collecte de la journalisation générale pour', connectedUser);
-            const results = [];
-            const today = Utils.getTodayDate();
-            let currentPage = 1;
-            let hasMorePages = true;
-            const pageFingerprints = new Set();
-            const targetDate = Utils.parseDate(today);
-            let completed = false;
-            let pageDateParsingFailed = false;
-            this.lastAuditMeta = {
-                fetchedEntries: 0,
-                uniqueEntries: 0,
-                duplicateEntries: 0,
-                paginationRepeated: false,
-                paginationDiagnostic: '',
-                paginationComplete: false,
-                pagesFetched: 0
-            };
-
-            try {
-                while (hasMorePages) {
-                    updateLoader(`Journalisation générale - Page ${currentPage}...`);
-
-                    const baseUrl = 'https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
-                    const params = new URLSearchParams();
-                    params.append('filters[user_id]', userId.logValue);
-                    params.append('filters[user_log_date]', today);
-
-                    Utils.log(`POST journalisation générale page ${currentPage}`);
-
-                    // Navigation native ModulR : POST limit=next (bouton "50 prochaines entrées").
-                    // Le serveur conserve son curseur de pagination dans la session.
-                    // Envoyer les filtres uniquement au premier POST, puis suivre les boutons natifs.
-                    const html = currentPage === 1
-                        ? await Utils.fetchPagePost(baseUrl, params.toString())
-                        : await Utils.fetchPagePost(baseUrl, new URLSearchParams({mcut:'', limit:'next'}).toString());
-                    const doc = Utils.parseHTML(html);
-                    const fingerprintOf = d => Array.from(d.querySelectorAll('table.table_list tr.color_grey_3'))
-                        .slice(0, 8).map(r => r.textContent.replace(/\s+/g, ' ').trim()).join('|');
-                    const noResult = html.includes('Aucun résultat') || html.includes('aucun résultat');
-                    if (noResult && currentPage === 1) {
-                        Utils.log('Aucun résultat pour logs généraux');
-                        break;
+        parseJournal(doc, connectedUser, date) {
+            const clean = node=>this.clean(node);
+            const identity = Utils.resolveUserKey(connectedUser);
+            if (!identity) throw new Error('Identité du journal non vérifiable');
+            const tables = [...doc.querySelectorAll('table.users_logs_table,table.table_list')].filter(t=>t.matches('.users_logs_table')||t.querySelector('tr.color_grey_3.no_hover_background'));
+            const empty = /aucun (?:résultat|enregistrement|élément|historique|événement)|aucune (?:donnée|entrée)/i.test(doc.body?.textContent || '');
+            if (!tables.length && empty && doc.querySelector('[name="filters[user_id]"]')) return [];
+            if (tables.length!==1) throw new Error('Structure du journal non reconnue');
+            const table=tables[0];
+            const logs=[];
+            let current=null;
+            for (const row of table.querySelectorAll('tr')) {
+                if (row.closest('table')!==table) continue;
+                const cells=[...row.children].filter(c=>c.tagName==='TD');
+                const modern = row.matches('.users_logs_entry');
+                const legacy = row.matches('.color_grey_3.no_hover_background')&&cells.length===6;
+                if (modern || legacy) {
+                    const rec=row.querySelector('.users_logs_entry_record');
+                    const keys=rec?[...rec.querySelectorAll('.users_logs_entry_muted')].map(clean):[];
+                    const user=clean(modern?row.querySelector('.users_logs_entry_header > .users_logs_entry_muted'):cells[0]);
+                    const when=clean(modern?row.querySelector('.users_logs_entry_date'):cells[2]);
+                    const actionRaw=clean(modern?row.querySelector('.status_badge_label'):cells[1]);
+                    const tableRaw=modern?keys.find(v=>!/^#/.test(v)):clean(cells[3]);
+                    const nid=modern?keys.find(v=>/^#/.test(v)):clean(cells[4]);
+                    const entityId=(nid||'').replace(/^#\s*/,'').trim();
+                    if (!tableRaw || !actionRaw || !user || !when) throw new Error('En-tête incomplet dans le journal');
+                    if (Utils.resolveUserKey(user)!==identity || when.match(/\b\d{2}\/\d{2}\/\d{4}\b/)?.[0]!==date) {
+                        throw new Error('Le journal a changé de personne ou de journée');
                     }
-
-                    const tableEl = doc.querySelector('table.table_list');
-                    if (!tableEl) {
-                        Utils.log('Pas de tableau table_list pour logs généraux');
-                        break;
-                    }
-
-                    const rows = tableEl.querySelectorAll('tr');
-                    Utils.log(`Page ${currentPage}: ${rows.length} lignes pour logs généraux`);
-
-                    const fingerprint = fingerprintOf(doc);
-                    if (fingerprint && pageFingerprints.has(fingerprint)) {
-                        this.lastAuditMeta.paginationRepeated = true;
-                        const paginationHints = Array.from(doc.querySelectorAll('a[href], input[name], select[name]'))
-                            .map(el => {
-                                const label = (el.textContent || el.getAttribute('title') || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-                                const href = el.getAttribute('href') || '';
-                                const name = el.getAttribute('name') || '';
-                                const value = el.value || el.getAttribute('value') || '';
-                                return { label, href, name, value };
-                            })
-                            .filter(item => /page|suiv|next|pagin/i.test(`${item.label} ${item.href} ${item.name}`))
-                            .slice(0, 12);
-                        this.lastAuditMeta.paginationDiagnostic = JSON.stringify(paginationHints);
-                        Utils.log(`Page ${currentPage} répétée par Modulr : arrêt sécurisé. Pagination à diagnostiquer.`);
-                        if (paginationHints.length) Utils.log('Indices pagination Modulr:', paginationHints);
-                        break;
-                    }
-                    if (fingerprint) pageFingerprints.add(fingerprint);
-                    this.lastAuditMeta.pagesFetched++;
-
-                    let entriesThisPage = 0;
-                    let currentEntry = null;
-
-                    for (const row of rows) {
-                        const cells = row.querySelectorAll('td');
-                        const isHeaderRow = row.classList.contains('color_grey_3') &&
-                                           row.classList.contains('no_hover_background') &&
-                                           cells.length === 6;
-
-                        if (isHeaderRow) {
-                            if (currentEntry) {
-                                results.push(currentEntry);
-                                entriesThisPage++;
-                            }
-
-                            const rawDate = cells[2]?.textContent?.trim() || '';
-                            const matchDate = rawDate.match(/(\d{2}\/\d{2}\/\d{4})/);
-                            const entryDate = matchDate ? Utils.parseDate(matchDate[1]) : null;
-                            if (!entryDate) pageDateParsingFailed = true;
-                            const actionRaw = cells[1]?.textContent?.trim() || '';
-                            const tableRaw = cells[3]?.textContent?.trim() || '';
-
-                            if ((!entryDate || (targetDate && entryDate.getTime() === targetDate.getTime())) &&
-                                actionRaw && (actionRaw.includes('Insertion') || actionRaw.includes('Mise à jour') || actionRaw.includes('Suppression'))) {
-                                currentEntry = {
-                                    user: cells[0]?.textContent?.trim() || 'N/A',
-                                    actionRaw: actionRaw,
-                                    action: this.translateAction(actionRaw),
-                                    date: cells[2]?.textContent?.trim() || 'N/A',
-                                    tableRaw: tableRaw,
-                                    table: Utils.translateTable(tableRaw),
-                                    entityId: cells[4]?.textContent?.trim() || 'N/A',
-                                    entityName: cells[5]?.textContent?.trim() || 'N/A',
-                                    clientName: null,
-                                    category: 'general',
-                                    changes: []
-                                };
-                            } else {
-                                currentEntry = null;
-                            }
-                        }
-                        else if (currentEntry && cells.length >= 2) {
-                            const redCell = row.querySelector('.background_light_red');
-                            const greenCell = row.querySelector('.background_light_green');
-
-                            if (redCell || greenCell) {
-                                const fieldSpan = cells[0]?.querySelector('span.high_margin_left');
-                                const fieldRaw = fieldSpan?.textContent?.trim() || cells[0]?.textContent?.trim() || '';
-
-                                if (fieldRaw) {
-                                    currentEntry.changes.push({
-                                        fieldRaw: fieldRaw,
-                                        field: Utils.translateField(fieldRaw),
-                                        oldValueRaw: redCell?.textContent?.trim() || '-',
-                                        oldValue: Utils.translateValue(redCell?.textContent?.trim() || '-'),
-                                        newValueRaw: greenCell?.textContent?.trim() || '-',
-                                        newValue: Utils.translateValue(greenCell?.textContent?.trim() || '-')
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    if (currentEntry) {
-                        results.push(currentEntry);
-                        entriesThisPage++;
-                    }
-
-                    Utils.log(`Page ${currentPage}: ${entriesThisPage} entrées générales ajoutées`);
-
-                    // Les résultats sont triés décroissants : arrêter à la première date plus ancienne.
-                    const dates = Array.from(rows).filter(r => r.classList.contains('color_grey_3'))
-                        .map(r => (r.querySelectorAll('td')[2]?.textContent || '').match(/(\d{2}\/\d{2}\/\d{4})/)?.[1])
-                        .filter(Boolean).map(d => Utils.parseDate(d)).filter(Boolean);
-                    const descending = dates.every((d, i) => i === 0 || dates[i - 1] >= d);
-                    const reachedOlder = descending && dates.some(d => targetDate && d < targetDate);
-                    if (reachedOlder) {
-                        completed = true;
-                        hasMorePages = false;
-                    } else {
-                        // Natif ModulR : la page suivante est un formulaire POST limit=next.
-                        const nextForm = Array.from(doc.querySelectorAll('form')).find(form =>
-                            form.querySelector('input[name="limit"][value="next"]'));
-                        const hasNext = !!nextForm;
-                        // Compter les lignes réellement présentes sur la page, pas seulement celles du jour.
-                        // Ainsi, un rapport du 17 lancé le 19 traverse bien les pages du 19 et du 18.
-                        const rawPageCount = Array.from(rows).filter(r => r.classList.contains('color_grey_3') &&
-                            r.classList.contains('no_hover_background') && r.querySelectorAll('td').length === 6).length;
-                        if (rawPageCount === 0 || !hasNext) {
-                            completed = true;
-                            hasMorePages = false;
-                        } else if (currentPage >= 500) {
-                            this.lastAuditMeta.paginationDiagnostic = 'Limite de sécurité de 500 pages atteinte';
-                            hasMorePages = false;
-                        } else {
-                            currentPage++;
-                            await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
-                        }
-                    }
-                }
-
-                this.lastAuditMeta.paginationComplete = completed && !this.lastAuditMeta.paginationRepeated && !pageDateParsingFailed;
-                Utils.log(`Total ${results.length} actions générales brutes trouvées`);
-            } catch (error) {
-                Utils.log('Erreur collecte journalisation générale:', error);
-            }
-
-            const seen = new Set();
-            const unique = [];
-            for (const log of results) {
-                const key = [
-                    log.actionRaw, log.tableRaw, log.entityId, log.entityName, log.date,
-                    (log.changes || []).map(c => `${c.fieldRaw}:${c.oldValueRaw}:${c.newValueRaw}`).join('|')
-                ].join('::');
-                if (seen.has(key)) {
-                    this.lastAuditMeta.duplicateEntries++;
+                    const key=JournalEventDictionary.normalize(tableRaw);
+                    const tableKey=({devis:'estimates',contrats:'policies',sinistres:'claims',taches:'tasks',emails_envoyes:'sent_emails',valeurs_des_champs_personnalises:'custom_fields_values'})[key]||key;
+                    current={user,actionRaw,action:this.translateAction(actionRaw),date:when,tableRaw,table:Utils.translateTable(tableRaw),
+                        entityId,entityName:clean(modern?rec?.querySelector('.users_logs_entry_name'):cells[5]),
+                        clientName:null,category:'general',tableKey,changes:[]};
+                    logs.push(current);
                     continue;
                 }
-                seen.add(key);
-                unique.push(log);
+                if (!current || cells.length<2) continue;
+                const before=row.querySelector('.background_light_red'),after=row.querySelector('.background_light_green');
+                if (!before && !after) continue;
+                const fieldRaw=this.fieldCode(cells[0],current.tableKey);
+                if (!fieldRaw) continue;
+                const value=el=>String(el?.textContent || '').trim()||'-';
+                const oldValueRaw=value(before),newValueRaw=value(after);
+                const display=v=>/^-?\d+(?:[.,]\d+)?$/.test(v)&&!['read','deleted','displayed_in_extranet'].includes(fieldRaw)?v:Utils.translateValue(v);
+                current.changes.push({fieldRaw,field:clean(cells[0].querySelector('.users_logs_field_label'))||Utils.translateField(fieldRaw),
+                    oldValueRaw,oldValue:display(oldValueRaw),newValueRaw,newValue:display(newValueRaw)});
             }
-            this.lastAuditMeta.fetchedEntries = results.length;
-            this.lastAuditMeta.uniqueEntries = unique.length;
-            Utils.log(`Journal brut conservé : ${unique.length} action(s) unique(s), ${this.lastAuditMeta.duplicateEntries} doublon(s) supprimé(s)`);
-            return unique;
+            if (!logs.length&&!empty) throw new Error('Aucun en-tête de journal reconnu');
+            return logs;
+        },
+        async collect(userId,connectedUser,updateLoader) {
+            const date=Utils.getTodayDate(), user=String(userId?.logValue||'');
+            const meta=this.lastAuditMeta={fetchedEntries:0,uniqueEntries:0,duplicateEntries:0,paginationRepeated:false,paginationDiagnostic:'',paginationComplete:false,pagesFetched:0};
+            const out=[], pages=new Set(), seen=new Map();
+            const base='https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
+            if (!/^[1-9]\d*$/.test(user)||Utils.getUserData(connectedUser).logValue!==user) throw new Error('Compte du journal incohérent');
+            const params=new URLSearchParams({'filters[user_id]':user,'filters[user_log_date_min]':date,'filters[user_log_date_max]':date,
+                'filters[action]':'','filters[table]':'','filters[id]':'','filters[name|like]':''});
+            let url=base;
+            try {
+                for(let n=1;n<=500;n++){
+                    updateLoader?.('Journalisation · page '+n);
+                    const html=n===1 ? await Utils.fetchPagePost(base,params.toString()) : await Utils.fetchPage(url);
+                    const doc=Utils.parseHTML(html);
+                    const batch=this.parseJournal(doc,connectedUser,date);
+                    const keys=batch.map(e=>JSON.stringify([e.actionRaw,e.tableRaw,e.entityId,e.entityName,e.date,e.changes.map(c=>[c.fieldRaw,c.oldValueRaw,c.newValueRaw])]));
+                    const stamp=JSON.stringify(keys);
+                    if (pages.has(stamp)) {
+                        meta.paginationRepeated=true;
+                        throw new Error('Page du journal répétée');
+                    }
+                    pages.add(stamp);meta.pagesFetched++;meta.fetchedEntries+=batch.length;
+                    const occurrences=new Map();
+                    batch.forEach((row,i)=>{
+                        // Des événements identiques à la même minute restent distincts sur leur page.
+                        const k=keys[i],count=(occurrences.get(k)||0)+1;
+                        occurrences.set(k,count);
+                        if(count<=(seen.get(k)||0)){meta.duplicateEntries++;return;}
+                        out.push(row);
+                    });
+                    for(const [k,count] of occurrences)seen.set(k,Math.max(count,seen.get(k)||0));
+                    const next=[...doc.querySelectorAll('a[title="Page suivante"],a[aria-label="Page suivante"],a[rel="next"]')].find(a=>
+                        !a.matches('.disabled,[aria-disabled="true"]')&&a.getAttribute('href')?.includes('UsersLogsList.php'));
+                    if(!next) {
+                        if(doc.querySelector('input[name="limit"][value="next"]'))throw new Error('Ancienne pagination du journal à vérifier');
+                        meta.paginationComplete=true;break;
+                    }
+                    const dest=new URL(next.getAttribute('href'),base);
+                    if(dest.origin!==location.origin||dest.pathname!==new URL(base).pathname||dest.searchParams.get('page')!==String(n+1))throw new Error('Lien de pagination inattendu');
+                    url=dest.href;
+                    await Utils.delay(150);
+                }
+            }catch(err){
+                meta.paginationDiagnostic=err.message;
+            }
+            meta.uniqueEntries=out.length;
+            return out;
         },
 
-        // La journalisation brute contient aussi les emails, tâches, devis, contrats
-        // et sinistres déjà affichés dans leurs rubriques. On ne garde ici que les
-        // événements complémentaires, en supprimant les doublons et le bruit système.
+        category(logs,key,label){
+            return logs.filter(log=>log.tableKey===key).map(log=>({...log,table:label,category:key,changes:log.changes.filter(c=>!['creation_date','creation_user_id','last_update','last_update_user_id','firm_id','office_id'].includes(c.fieldRaw))}));
+        },
+
+
         keepUsefulUniqueLogs(results) {
             const alreadyReported = /(^|[^a-z])(tasks?|tâches?|emails?|sent_emails|estimates?|devis|polic(?:y|ies)|contrats?|claims?|sinistres?)([^a-z]|$)/i;
             const technicalFields = new Set([
@@ -2194,39 +2044,6 @@
                 output.push(log);
             }
             return output;
-        },
-
-        // Collecter les devis
-        async collectEstimates(userId, connectedUser, updateLoader) {
-            Utils.log('Collecte des devis pour', connectedUser);
-            const today = Utils.getTodayDate();
-
-            const estimates = await this.collectByTable(userId, today, 'estimates', 'Devis', updateLoader);
-
-            Utils.log(`${estimates.length} actions sur devis trouvées`);
-            return estimates;
-        },
-
-        // Collecter les contrats
-        async collectPolicies(userId, connectedUser, updateLoader) {
-            Utils.log('Collecte des contrats pour', connectedUser);
-            const today = Utils.getTodayDate();
-
-            const policies = await this.collectByTable(userId, today, 'policies', 'Contrats', updateLoader);
-
-            Utils.log(`${policies.length} actions sur contrats trouvées`);
-            return policies;
-        },
-
-        // Collecter les sinistres
-        async collectClaims(userId, connectedUser, updateLoader) {
-            Utils.log('Collecte des sinistres pour', connectedUser);
-            const today = Utils.getTodayDate();
-
-            const claims = await this.collectByTable(userId, today, 'claims', 'Sinistres', updateLoader);
-
-            Utils.log(`${claims.length} actions sur sinistres trouvées`);
-            return claims;
         },
 
         translateAction(action) {
@@ -2809,7 +2626,7 @@
 
         domain(log) {
             const table = this.normalize(`${log?.tableRaw || ''} ${log?.table || ''}`);
-            if (/custom_fields_values/.test(table)) return 'Champs personnalisés';
+            if (/custom_fields_values|valeurs_des_champs_personnalises/.test(table)) return 'Champs personnalisés';
             if (/estimate|devis/.test(table)) return 'Devis';
             if (/polic|contrat/.test(table)) return 'Contrats';
             if (/claim|sinistre/.test(table)) return 'Sinistres';
@@ -2862,7 +2679,7 @@
                 if (eventType === '49') return {known:true,technical:true,domain,label:'Trace ModulR · appel entrant',subtype:'task_call_in',confidence:'forte'};
                 if (eventType === '50') return {known:true,technical:true,domain,label:'Trace ModulR · appel sortant',subtype:'task_call_out',confidence:'forte'};
                 const state = this.normalize(this.newValue(log,'task_state'));
-                if (state === 'cancelled' || state === 'canceled') return {known:true,technical:false,domain,label:'Tâche annulée',subtype:'task_cancel',confidence:'forte'};
+                if (['cancelled','canceled','annule','annulee'].includes(state)) return {known:true,technical:false,domain,label:'Tâche annulée',subtype:'task_cancel',confidence:'forte'};
                 const closed = this.change(log,'closing_date','completion_date','completed_date','closed_date','date_de_cloture');
                 if (closed) {
                     const before=String(closed.oldValueRaw||'-').trim(), after=String(closed.newValueRaw||'-').trim();
@@ -2892,7 +2709,7 @@
                 }
                 if (status) {
                     const after=this.normalize(status.newValueRaw);
-                    if (after==='sent') return {known:true,technical:false,domain,label:'Email envoyé',subtype:'email_sent',confidence:'forte'};
+                    if (['sent','envoye','envoyee'].includes(after)) return {known:true,technical:false,domain,label:'Email envoyé',subtype:'email_sent',confidence:'forte'};
                     if (after.includes('email_in_queue') || after.includes('queue')) return {known:true,technical:true,domain,label:'Email mis en file d’envoi',subtype:'email_queue',confidence:'forte'};
                 }
                 if (has('assigned_to','assigned_by')) return {known:true,technical:false,domain,label:'Email attribué à un collaborateur',subtype:'email_assign',confidence:'forte'};
@@ -3007,7 +2824,7 @@
             }
             const journalClosed=[];
             for(const [id,group] of taskGroups){
-                const cancelled=group.some(log=>['cancelled','canceled'].includes(this.normalize(this.newValue(log,'task_state'))));
+                const cancelled=group.some(log=>['cancelled','canceled','annule','annulee'].includes(this.normalize(this.newValue(log,'task_state'))));
                 const closeLog=group.find(log=>{
                     const c=this.change(log,'closing_date')||this.change(log,'completion_date')||this.change(log,'completed_date')||this.change(log,'closed_date');
                     const after=String(c?.newValueRaw||'').trim();
@@ -3111,7 +2928,7 @@
             const attachmentDocumentIds=new Set();
             for(const log of auditLogs){
                 const table=this.normalize(`${log.tableRaw||''} ${log.table||''}`);
-                if(!/sent_emails_attachments/.test(table)) continue;
+                if(!/sent_emails_attachments|pieces_jointes_des_emails_envoyes/.test(table)) continue;
                 const docId=this.entityValue(log,'document_id');
                 if(docId) attachmentDocumentIds.add(docId);
             }
@@ -3230,7 +3047,7 @@
 
         generateHTML() {
             const {
-                emailsSent = [], emailsAffected = [], pendingEmailsCount = 0,
+                emailsSent = [], emailsAffected = [], pendingEmailsCount = null,
                 aircallCalls = [], tasksCompleted = [], tasksOverdue = [], pendingTasks = [],
                 logs = [], auditLogs = [], auditMeta = {}, journalEvents = [], crossChecks = {}, estimates = [], policies = [], claims = [],
                 assignedEstimates = { total: null, statuses: [], unavailable:true },
@@ -3242,10 +3059,12 @@
             const estimateCounts = ActivityDictionary.counts(estimates);
             const policyCounts = ActivityDictionary.counts(policies);
             const claimCounts = ActivityDictionary.counts(claims);
-            const overduePendingTasks = pendingTasks.filter(task => task.daysOverdue > 0).length;
+            const overduePendingTasks = pendingTasks.filter(task => task.isOverdue).length;
             const normalPendingTasks = Math.max(0, pendingTasks.length - overduePendingTasks);
             const estimatesKnown = Number.isSafeInteger(assignedEstimates.total);
-            const totalPending = estimatesKnown ? assignedEstimates.total + (pendingEmailsCount || 0) + pendingTasks.length : '—';
+            const tasksKnown=!(this.data.gaps||[]).includes('Tâches à traiter indisponibles');
+            const emailsKnown=Number.isSafeInteger(pendingEmailsCount);
+            const totalPending = estimatesKnown && emailsKnown && tasksKnown ? assignedEstimates.total + pendingEmailsCount + pendingTasks.length : '—';
         
             const subtypeLabels = {
                 apporteur: 'Apporteur',
@@ -3564,7 +3383,7 @@
             const emailSummary = `
                 <button type="button" class="ltoa-metric-btn" data-section="emails" data-kind="sent" data-detail-title="Emails · ${emailsSent.length} envoyés aujourd’hui"><b>${emailsSent.length}</b> envoyés aujourd’hui</button>
                 <button type="button" class="ltoa-metric-btn" data-section="emails" data-kind="affected" data-detail-title="Emails · ${emailsAffected.length} classés aujourd’hui"><b>${emailsAffected.length}</b> classés aujourd’hui</button>
-                <span class="ltoa-metric-btn" style="cursor:default"><b>${pendingEmailsCount || 0}</b> à traiter</span>`;
+                <span class="ltoa-metric-btn" style="cursor:default"><b>${emailsKnown ? pendingEmailsCount : '—'}</b> à traiter</span>`;
         
             const callInbound = aircallCalls.filter(call => call.type === 'entrant').length;
             const callOutbound = aircallCalls.filter(call => call.type === 'sortant').length;
@@ -3624,6 +3443,11 @@
                             </header>
         
                             <main class="ltoa-main">
+                                <div class="ltoa-source-health" style="font-size:12px;color:#42566a;margin:5px 0 12px" role="status">
+                                    ${auditMeta.paginationComplete?'Journal vérifié':'Journal à vérifier'} · ${auditLogs.length} événements · ${auditMeta.pagesFetched||0} pages · ${aircallStatus?.state==='complete'?'Aircall disponible':'Aircall à vérifier'}
+                                    ${auditMeta.duplicateEntries?' · '+auditMeta.duplicateEntries+' doublons écartés':''}
+                                </div>
+                                ${(this.data.gaps||[]).length?'<div class="ltoa-warning"><b>Rapport partiel</b> · '+this.data.gaps.map(Utils.escapeHtml).join(' · ')+'</div>':''}
                                 ${aircallStatus?.state === 'error' ? `<div class="ltoa-warning">${Utils.escapeHtml(aircallStatus.message || 'Erreur Aircall')}</div>` : ''}
                                 ${notes ? `<div class="ltoa-report-note"><strong>Note</strong><div>${Utils.escapeHtml(notes)}</div></div>` : ''}
         
@@ -3643,15 +3467,15 @@
                                             <div class="ltoa-work-statuses">${assignedStatuses || '<span class="ltoa-muted">' + (estimatesKnown ? 'Aucun devis assigné' : 'Comptage indisponible. Relancez depuis le tableau de bord chargé.') + '</span>'}</div>
                                         </div>
                                         <div class="ltoa-work-card">
-                                            <div class="ltoa-work-card-head"><span>Emails à traiter</span><strong>${pendingEmailsCount || 0}</strong></div>
+                                            <div class="ltoa-work-card-head"><span>Emails à traiter</span><strong>${emailsKnown ? pendingEmailsCount : '—'}</strong></div>
                                             <p>Emails affectés toujours en attente de traitement</p>
                                         </div>
                                         <div class="ltoa-work-card">
-                                            <div class="ltoa-work-card-head"><span>Tâches à traiter</span><strong>${pendingTasks.length}</strong></div>
-                                            <p>Tâches ouvertes affectées au collaborateur</p>
+                                            <div class="ltoa-work-card-head"><span>Tâches à traiter</span><strong>${tasksKnown ? pendingTasks.length : '—'}</strong></div>
+                                            <p>Attribution individuelle${tasksKnown && Number.isInteger(this.data.extraTasks) ? ' · Mes tâches '+(pendingTasks.length+this.data.extraTasks)+' dont '+this.data.extraTasks+' autres' : ''}</p>
                                             <div class="ltoa-work-statuses">
-                                                <span class="ltoa-work-status ltoa-task-status is-todo"><b>${normalPendingTasks}</b><small>À faire</small></span>
-                                                <span class="ltoa-work-status ltoa-task-status is-overdue"><b>${overduePendingTasks}</b><small>En retard</small></span>
+                                                <span class="ltoa-work-status ltoa-task-status is-todo"><b>${tasksKnown ? normalPendingTasks : '—'}</b><small>À faire</small></span>
+                                                <span class="ltoa-work-status ltoa-task-status is-overdue"><b>${tasksKnown ? overduePendingTasks : '—'}</b><small>En retard</small></span>
                                                 <span class="ltoa-work-status ltoa-task-status is-done"><b>${tasksCompleted.length}</b><small>Traitées aujourd’hui</small></span>
                                             </div>
                                         </div>
@@ -3903,7 +3727,7 @@
     try {
         const {
             emailsSent = [], emailsAffected = [], aircallCalls = [],
-            tasksCompleted = [], tasksOverdue = [], logs = [], journalEvents = [],
+            tasksCompleted = [], tasksOverdue = [], logs = [], journalEvents = [], auditMeta = {},
             estimates = [], policies = [], claims = [],
             user = '', date = ''
         } = this.data;
@@ -4338,7 +4162,7 @@
     try {
         const {
             emailsSent = [], emailsAffected = [], aircallCalls = [],
-            tasksCompleted = [], logs = [], journalEvents = [], estimates = [],
+            tasksCompleted = [], logs = [], journalEvents = [], auditMeta = {}, estimates = [],
             policies = [], claims = [], user = '', date = ''
         } = this.data;
 
@@ -5640,7 +5464,15 @@ ${chronoHTML}
     // ============================================
     // GÉNÉRATION DU RAPPORT
     // ============================================
+    let reportBusy = false;
+    const gaps=new Set();
+    function warnReport(key) { gaps.add(key); }
     async function generateReport() {
+        if(reportBusy)return;
+        reportBusy=true;
+        gaps.clear();
+        const trigger=document.getElementById('ltoa-daily-report-v4-btn');
+        trigger?.setAttribute('aria-busy','true');
         const loader = showLoader();
 
         try {
@@ -5658,6 +5490,7 @@ ${chronoHTML}
             // sur l'état normal de la boîte de réception.
             loader.update(2, 10, 'Comptage emails à traiter...');
             const pendingEmailsCount = await PendingEmailsCollector.collect(connectedUser, loader.updateStatus);
+            if(!Number.isSafeInteger(pendingEmailsCount))warnReport('Compteur des mails à traiter indisponible');
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Étape 2b: Emails classés/rattachés à une fiche aujourd'hui.
@@ -5666,11 +5499,22 @@ ${chronoHTML}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Charge actuelle : toutes les tâches ouvertes affectées au collaborateur
+            let previousTasks;
+            try{
+                previousTasks=await Utils.rememberFilter(TaskListUtils.baseUrl,'select[name="tasks_filters[task_recipient]"]',/^tasks_filters\[/);
+            }catch{warnReport('Filtre de tâches initial non identifié');}
             const pendingTasks = await PendingTasksCollector.collect(userId, connectedUser, loader.updateStatus);
+            let extraTasks=null;
+            try{
+                const mine=await TaskListUtils.fetchAll(new URLSearchParams({'tasks_filters[task_recipient]':'mine','tasks_filters[task_status]':'not_finished'}),loader.updateStatus,'Vue Mes tâches');
+                const ids=new Set(mine.flatMap(p=>p.rows.map(r=>TaskListUtils.taskId(r))));
+                if(pendingTasks.every(t=>ids.has(t.id))) extraTasks=ids.size-pendingTasks.length;
+            }catch{warnReport('Vue Mes tâches non rapprochée');}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Charge actuelle en devis depuis le tableau de bord
             const assignedEstimates = await EstimatesAssignmentCollector.collect(userId, loader.updateStatus);
+            if(!Number.isSafeInteger(assignedEstimates.total))warnReport('Devis non vérifiés. Sélectionnez Mes devis dans le tableau de bord.');
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Étape 3: Appels Aircall
@@ -5689,6 +5533,8 @@ ${chronoHTML}
             // Étape 4: Tâches terminées
             loader.update(4, 35, 'Collecte des tâches terminées...');
             const tasksCompleted = await TasksCompletedCollector.collect(userId, connectedUser, loader.updateStatus);
+            if(previousTasks)try{await Utils.fetchPage(TaskListUtils.baseUrl+'?'+previousTasks.toString());}
+            catch{warnReport('Vérifier les filtres de la liste de tâches');}
             await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
 
             // Étape 5: Tâches en retard
@@ -5699,28 +5545,21 @@ ${chronoHTML}
                 .filter(task => task.isOverdue)
                 .sort((a, b) => (b.daysOverdue || 0) - (a.daysOverdue || 0));
 
-            // Étape 6: Devis
-            loader.update(6, 58, 'Collecte des devis...');
-            const estimates = await LogsCollector.collectEstimates(userId, connectedUser, loader.updateStatus);
-            await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
-
-            // Étape 7: Contrats
-            loader.update(7, 72, 'Collecte des contrats...');
-            const policies = await LogsCollector.collectPolicies(userId, connectedUser, loader.updateStatus);
-            await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
-
-            // Étape 8: Sinistres
-            loader.update(8, 82, 'Collecte des sinistres...');
-            const claims = await LogsCollector.collectClaims(userId, connectedUser, loader.updateStatus);
-            await Utils.delay(CONFIG.DELAY_BETWEEN_REQUESTS);
-
-            // Étape 9: Journalisation générale brute.
-            // On conserve TOUT ce que ModulR expose, puis on dérive séparément
-            // les "autres actions" utiles à l'ancienne vue.
-            loader.update(9, 88, 'Collecte de la journalisation complète...');
-            const auditLogs = await LogsCollector.collect(userId, connectedUser, loader.updateStatus);
-            const auditMeta = { ...(LogsCollector.lastAuditMeta || {}) };
-            const logs = LogsCollector.keepUsefulUniqueLogs(auditLogs);
+            loader.update(6,60,'Rapprochement du journal et des dossiers…');
+            const journalUrl='https://courtage.modulr.fr/fr/scripts/UsersLogs/UsersLogsList.php';
+            let previousJournal;
+            try{previousJournal=await Utils.rememberFilter(journalUrl,'select[name="filters[user_id]"]',/^filters\[/);}
+            catch{warnReport('Filtre initial du journal non identifié');}
+            const auditLogs=await LogsCollector.collect(userId,connectedUser,loader.updateStatus);
+            if(previousJournal)try{await Utils.fetchPagePost(journalUrl,previousJournal.toString());}
+            catch{warnReport('Vérifier le filtre du journal');}
+            const auditMeta={...LogsCollector.lastAuditMeta};
+            if(!auditMeta.paginationComplete) warnReport('Journal incomplet · '+(auditMeta.paginationDiagnostic||'pagination à contrôler'));
+            const estimates=LogsCollector.category(auditLogs,'estimates','Devis');
+            const policies=LogsCollector.category(auditLogs,'policies','Contrats');
+            const claims=LogsCollector.category(auditLogs,'claims','Sinistres');
+            const logs=LogsCollector.keepUsefulUniqueLogs(auditLogs);
+            loader.update(9,88,'Devis, contrats et sinistres…');
 
             // Étape 10: Résolution des clients (correspondance email <-> N° client <-> nom)
             loader.update(10, 94, 'Résolution des clients...');
@@ -5759,10 +5598,10 @@ ${chronoHTML}
                 aircallCalls: intelligence.aircallCalls, // Appels enrichis par contrôle journalisation
                 tasksCompleted: resolvedData.tasksCompleted,
                 tasksOverdue: resolvedData.tasksOverdue,
-                pendingTasks: pendingTasks,
+                pendingTasks: pendingTasks, extraTasks,
                 logs: resolvedData.logs,
                 auditLogs: resolvedData.auditLogs || auditLogs,
-                auditMeta: auditMeta,
+                auditMeta: auditMeta, gaps:[...gaps],
                 journalEvents: intelligence.events,
                 crossChecks: intelligence.crossChecks,
                 estimates: resolvedData.estimates,
@@ -5782,6 +5621,9 @@ ${chronoHTML}
             Utils.log('Erreur génération rapport:', error);
             loader.remove();
             alert(`❌ Erreur lors de la génération:\n${error.message}\n\nVoir console pour détails.`);
+        } finally {
+            reportBusy=false;
+            trigger?.removeAttribute('aria-busy');
         }
     }
 
@@ -5938,7 +5780,7 @@ ${chronoHTML}
 
             document.getElementById('ltoa-date-confirm').addEventListener('click', () => {
                 const inputValue = dateInput.value;
-                if (!inputValue) return;
+                if (!inputValue||inputValue>formatDateInput(today)||!dateInput.checkValidity()) { dateInput.reportValidity();return; }
                 REPORT_NOTES = noteInput?.value.trim() || '';
                 const parts = inputValue.split('-');
                 const formattedDate = `${parts[2]}/${parts[1]}/${parts[0]}`;
@@ -5952,7 +5794,7 @@ ${chronoHTML}
 
             modal.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape') cancel();
-                if (e.key === 'Enter' && e.target !== noteInput) {
+                if (e.key === 'Enter' && e.target === dateInput) { e.preventDefault();
                     document.getElementById('ltoa-date-confirm').click();
                 }
             });
@@ -5960,6 +5802,7 @@ ${chronoHTML}
     }
 
     async function handleReportClick() {
+        if (reportBusy || document.getElementById('ltoa-date-picker-modal')) return;
         const existingModal = document.getElementById('ltoa-report-modal');
 
         if (existingModal) {
@@ -5993,33 +5836,45 @@ ${chronoHTML}
     }
 
     function addReportButton() {
-        if (!window.location.href.includes('courtage.modulr.fr')) return;
-        if (document.getElementById('ltoa-daily-report-v4-btn')) return;
-
-        const header = document.querySelector('#main-header-nav.app_header_shortcuts');
-        const legacy = document.querySelector('#main-header-nav .content .left');
-        if (!header && !legacy) return;
-        const button = document.createElement('a');
-        button.id = 'ltoa-daily-report-v4-btn';
-        button.href = '#';
-        button.title = 'Rapport du jour';
-        button.setAttribute('aria-label',button.title);
-        button.className = header ? 'ui_icon_button banner_icon' : 'left banner_icon';
-        button.innerHTML = '<span class="fa fa-chart-bar" aria-hidden="true"></span>';
-        button.addEventListener('click', e => { e.preventDefault(); handleReportClick(); });
-        if (header) {
-            const host = document.createElement('span');
-            host.className = 'app_header_shortcut low_margin_left';
-            host.append(button);
-            header.append(host);
-        } else legacy.append(button);
+        if (window.self!==window.top || location.hostname!=='courtage.modulr.fr') return;
+        const header=document.querySelector('#main-header-nav.app_header_shortcuts');
+        const legacy=document.querySelector('#main-header-nav .content .left');
+        const target=header||legacy;
+        if(!target) return;
+        const prev=document.getElementById('ltoa-daily-report-v4-btn');
+        if(prev && target.contains(prev))return;
+        if(prev) (prev.closest('.ltoa-report-host')||prev).remove();
+        if(!document.getElementById('ltoa-report-nav-css')){
+            const style=document.createElement('style'); style.id='ltoa-report-nav-css';
+            style.textContent=[
+                '#main-header-nav .ltoa-report-host{display:inline-flex;align-items:center;margin-inline-start:5px;flex-shrink:0}',
+                '#main-header-nav #ltoa-daily-report-v4-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-width:32px;width:auto;height:32px;line-height:1;padding:0 10px;color:inherit;background:rgba(255,255,255,.115);border:1px solid rgba(255,255,255,.33);border-radius:8px;font-family:inherit;font-weight:600;font-size:13px;text-decoration:none;transition:background .15s}',
+                '#main-header-nav #ltoa-daily-report-v4-btn svg{width:16px;height:16px;flex:none}',
+                '#main-header-nav #ltoa-daily-report-v4-btn:is(:hover,:focus-visible){background:rgba(255,255,255,.24);outline:2px solid currentColor;outline-offset:1px}',
+                '#main-header-nav #ltoa-daily-report-v4-btn[aria-busy=true]{opacity:.64;cursor:progress}',
+                '@media(max-width:1130px){#main-header-nav #ltoa-daily-report-v4-btn{padding:0 7px}#ltoa-daily-report-v4-btn .ltoa-report-text{display:none}}'
+            ].join('');
+            document.head.append(style);
+        }
+        const host=document.createElement('span');
+        host.className='app_header_shortcut ltoa-report-host';
+        const button=document.createElement('a');
+        button.id='ltoa-daily-report-v4-btn';button.href='#';
+        button.title='Rapport d’activité · 5.10.0';
+        button.setAttribute('aria-label','Rapport d’activité');
+        button.className=header?'ui_icon_button banner_icon':'left banner_icon';
+        button.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v17h18M8 15v-4m5 4V5m5 10V8"/></svg><span class="ltoa-report-text">Rapport</span>';
+        button.addEventListener('click',event=>{event.preventDefault();if(button.getAttribute('aria-busy')!=='true')handleReportClick();});
+        host.append(button);target.append(host);
     }
+
 
     // ============================================
     // INITIALISATION
     // ============================================
     function init() {
-        Utils.log(`Script LTOA Rapport ${typeof GM_info !== 'undefined' && GM_info.script?.version ? 'v' + GM_info.script.version : ''} chargé`);
+        if (window.self!==window.top) return;
+        console.info(`Script LTOA Rapport ${typeof GM_info !== 'undefined' && GM_info.script?.version ? 'v' + GM_info.script.version : ''} chargé`);
 
         // Attendre que le DOM soit prêt
         if (document.readyState === 'loading') {
