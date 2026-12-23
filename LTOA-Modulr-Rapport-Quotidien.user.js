@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA Modulr - Rapport Quotidien
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      5.9.6
+// @version      5.9.7
 // @description  Génération automatique du rapport d’activité quotidien dans Modulr
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -605,66 +605,21 @@
         },
 
         resolveUserKey: (value) => {
-            const wanted = Utils.normalizeUserName(value);
-            if (!wanted) return null;
-
-            const entries = Object.keys(USER_MAP).map(key => ({
-                key,
-                normalized: Utils.normalizeUserName(key)
-            }));
-
-            // Priorité absolue au nom complet normalisé.
-            let found = entries.find(entry => entry.normalized === wanted);
-            if (found) return found.key;
-
-            // Tolérance aux libellés Modulr qui ajoutent/enlèvent ponctuation ou texte.
-            found = entries.find(entry =>
-                wanted.includes(entry.normalized) || entry.normalized.includes(wanted)
-            );
-            if (found) return found.key;
-
-            // Dernier fallback uniquement si prénom ET nom correspondent,
-            // quel que soit leur ordre. Jamais sur une seule partie du nom.
-            const wantedParts = new Set(wanted.split(' ').filter(part => part.length > 1));
-            found = entries.find(entry => {
-                const parts = entry.normalized.split(' ').filter(part => part.length > 1);
-                return parts.length >= 2 && parts.every(part => wantedParts.has(part));
-            });
-
-            return found?.key || null;
+            const canon = v => Utils.normalizeUserName(v).split(' ').filter(Boolean).sort().join(' ');
+            const target = canon(value);
+            if (!target.includes(' ')) return null;
+            const matches = Object.keys(USER_MAP).filter(name => canon(name) === target);
+            return new Set(matches.map(key => USER_MAP[key].logValue)).size === 1 ? matches[0] : null;
         },
 
         getConnectedUser: () => {
             const users = Object.keys(USER_MAP);
-
-            const candidates = [];
-
-            // MÉTHODE PRINCIPALE
-            const connectedUserDiv = document.querySelector('.connectedUser span.tooltip');
-            if (connectedUserDiv) {
-                candidates.push(
-                    connectedUserDiv.getAttribute('title') || '',
-                    connectedUserDiv.textContent || ''
-                );
-            }
-
-            // FALLBACK DOM
-            const userSpan = document.querySelector('span.tooltip span.fa-user');
-            if (userSpan && userSpan.parentElement) {
-                candidates.push(
-                    userSpan.parentElement.getAttribute('oldtitle') || '',
-                    userSpan.parentElement.getAttribute('title') || '',
-                    userSpan.parentElement.textContent || ''
-                );
-            }
-
-            for (const candidate of candidates) {
-                const resolved = Utils.resolveUserKey(candidate);
-                if (resolved) {
-                    Utils.log('Utilisateur détecté:', resolved);
-                    return resolved;
-                }
-            }
+            const names = [...document.querySelectorAll('.connectedUser .app_header_user_name')];
+            const legacy = document.querySelector('.connectedUser span.tooltip');
+            const candidates = names.length ? names.map(n=>n.textContent) :
+                [legacy?.getAttribute('title'),legacy?.getAttribute('oldtitle'),legacy?.textContent];
+            const matches = new Set(candidates.map(Utils.resolveUserKey).filter(Boolean));
+            if (matches.size === 1) return [...matches][0];
 
             // Dernier recours manuel, avec la même résolution robuste.
             Utils.log('Utilisateur non détecté, demande manuelle');
@@ -1387,56 +1342,54 @@
     // COLLECTEUR DES DEVIS ACTUELLEMENT ASSIGNÉS
     // ============================================
     const EstimatesAssignmentCollector = {
+        read(doc, id) {
+            const statuses = new Map();
+            const groups = [...doc.querySelectorAll('section.dashboard_widget')].filter(s =>
+                s.querySelector('a.ui_chart_legend_item[href*="EstimatesList.php"][href*="referent_user_id="]'));
+            const legacy = [...doc.querySelectorAll('table.box_statistics')].filter(t => /mes devis/i.test(t.textContent));
+            const modern = groups.length > 0;
+            const widgets = modern ? groups : legacy;
+            if (widgets.length !== 1) return null;
+            const links = widgets[0].querySelectorAll(modern ? 'a.ui_chart_legend_item[href*="EstimatesList.php"]' :
+                'tr.box_statistics_line a[href*="referent_user_id="]');
+            for (const link of links) {
+                const url = new URL(link.getAttribute('href'),location.href);
+                const q = url.searchParams;
+                if (url.origin !== location.origin || q.get('no_referent') === '1') continue;
+                if (q.get('referent_user_id') !== id) {
+                    if (modern) return null;
+                    continue;
+                }
+                const status = q.get('status');
+                const labelNode = modern ? link.querySelector('.ui_chart_legend_label') :
+                    link.closest('tr')?.querySelector('.box_statistics_status');
+                const label = labelNode?.textContent?.replace(/\s+/g,' ').trim();
+                const raw = link.querySelector(modern ? '.ui_chart_legend_value' : '.widget_number')?.textContent.replace(/\s+/g,'');
+                if (!label || !status || !/^\d+$/.test(raw || '') || !Number.isSafeInteger(Number(raw))) return null;
+                if (/sans référent/i.test(label)) continue;
+                const count = Number(raw);
+                const previous = statuses.get(status);
+                if (previous && (previous.label !== label || previous.count !== count)) return null;
+                statuses.set(status,{status,label,count});
+            }
+            if (!statuses.size) return null;
+            const values = [...statuses.values()];
+            return {total:values.reduce((sum,s)=>sum+s.count,0), statuses:values};
+        },
+
         async collect(userId, updateLoader) {
-            const empty = { total: 0, statuses: [] };
+            const unknown = { total:null, statuses:[], unavailable:true };
+            const id = String(userId?.logValue || '').trim();
+            if (!/^[1-9]\d*$/.test(id)) return unknown;
             try {
-                if (updateLoader) updateLoader('Comptage des devis actuellement assignés...');
+                updateLoader?.('Comptage des devis actuellement assignés…');
+                const live = this.read(document,id);
+                if (live) return live;
                 const html = await Utils.fetchPage('https://courtage.modulr.fr/fr/scripts/dashboard/dashboard.php');
-                const doc = Utils.parseHTML(html);
-                const referentId = String(userId?.logValue || '').trim();
-                if (!referentId) return empty;
-
-                const tables = Array.from(doc.querySelectorAll('table.box_statistics'));
-                const table = tables.find(t => /Mes devis/i.test(t.textContent || ''));
-                if (!table) {
-                    Utils.log('Widget "Mes devis" introuvable sur le tableau de bord');
-                    return empty;
-                }
-
-                const statuses = [];
-                for (const row of table.querySelectorAll('tr.box_statistics_line')) {
-                    const label = row.querySelector('.box_statistics_status')?.textContent?.replace(/\s+/g, ' ').trim();
-                    if (!label || /sans référent/i.test(label)) continue;
-
-                    const links = Array.from(row.querySelectorAll('a[href*="referent_user_id="]'));
-                    const mine = links.find(a => {
-                        try {
-                            const url = new URL(a.getAttribute('href'), location.origin);
-                            return url.searchParams.get('referent_user_id') === referentId &&
-                                   url.searchParams.get('no_referent') !== '1';
-                        } catch (_) {
-                            return false;
-                        }
-                    });
-                    if (!mine) continue;
-
-                    const count = parseInt(mine.querySelector('.widget_number')?.textContent?.trim() || '0', 10) || 0;
-                    let status = '';
-                    try {
-                        const url = new URL(mine.getAttribute('href'), location.origin);
-                        status = url.searchParams.get('status') || '';
-                    } catch (_) {}
-
-                    statuses.push({ label, status, count });
-                }
-
-                return {
-                    total: statuses.reduce((sum, item) => sum + item.count, 0),
-                    statuses
-                };
+                return this.read(Utils.parseHTML(html),id) || unknown;
             } catch (error) {
-                Utils.log('Erreur comptage devis assignés:', error);
-                return empty;
+                Utils.log('Comptage des devis indisponible',error);
+                return unknown;
             }
         }
     };
@@ -1460,11 +1413,21 @@
         },
 
         dueDate(row) {
-            const cells = Array.from(row.querySelectorAll('td.align_center, td'));
-            for (const cell of cells) {
-                const text = (cell.textContent || '').replace(/\s+/g, ' ').trim();
+            const norm = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase().replace(/\s+/g,' ');
+            const table = row.closest('table');
+            const title = [...(table?.querySelectorAll('th') || [])].find(el =>
+                el.closest('table') === table && norm(el.textContent) === 'date prevue');
+            const cells = [...row.children];
+            let dates;
+            if (title) {
+                const columns = [...title.parentElement.children];
+                if (columns.length !== cells.length || columns.some(c=>Number(c.getAttribute('colspan') || 1) !== 1)) return '';
+                dates = [cells[columns.indexOf(title)]];
+            } else dates = cells.filter(c=>c.matches('td.task_card.nowrap,td.align_center'));
+            for (const cell of dates) {
+                const text = cell.textContent.replace(/\s+/g, ' ').trim();
                 const match = text.match(/\b(\d{2}\/\d{2}\/\d{4})(?:\s+(?:à\s*)?(\d{1,2}:\d{2}))?/);
-                if (match) return match[1] + (match[2] ? ` à ${match[2]}` : '');
+                if (match) return match[1] + (match[2] ? ' à '+match[2] : '');
             }
             return '';
         },
@@ -1496,8 +1459,11 @@
         },
 
         isOverdue(row, dueDate) {
+            const label = row.querySelector('.status_badge_label')?.textContent?.trim();
+            if (/^(terminée?|annulée?|clôturée?)$/i.test(label || '')) return false;
+            if (/^en retard$/i.test(label || '')) return true;
             const byStyle = row.classList.contains('task_late_background_color') ||
-                !!row.querySelector('.task_late_icon, .task_late_divider, .fa-exclamation-triangle, [class*="late"], [class*="overdue"]');
+                !!row.querySelector('.task_late_icon, .task_late_divider, .fa-exclamation-triangle, .task_overdue');
             return byStyle || TasksOverdueCollector.calculateDaysOverdue(dueDate) > 0;
         },
 
@@ -1608,7 +1574,7 @@
                         if (completedDate !== reportDate) continue;
                         seen.add(taskId);
 
-                        const titleSpan = row.querySelector('span.font_size_higher');
+                        const titleSpan = row.querySelector('.task_list_name, span.font_size_higher');
                         const clientLink = row.querySelector('a[href*="clients_card"]');
                         let content = TaskListUtils.contentNearRow(page, row);
 
@@ -1652,6 +1618,8 @@
                 const html = await Utils.fetchPage(url);
                 const doc = Utils.parseHTML(html);
 
+                const notes = doc.querySelector('#task_container .task_card_notes');
+                if (notes) return {content:Utils.cleanRichText(notes.innerHTML)};
                 const candidates = [
                     doc.querySelector('td[colspan] p'),
                     doc.querySelector('textarea'),
@@ -1694,7 +1662,7 @@
                         if (!taskId || seen.has(taskId)) continue;
                         seen.add(taskId);
 
-                        const title = Utils.cleanRichText(row.querySelector('span.font_size_higher')?.textContent || 'Tâche');
+                        const title = Utils.cleanRichText(row.querySelector('.task_list_name, span.font_size_higher')?.textContent || 'Tâche');
                         const clientLink = row.querySelector('a[href*="clients_card"]');
                         const dueDate = TaskListUtils.dueDate(row);
                         const daysOverdue = TasksOverdueCollector.calculateDaysOverdue(dueDate);
@@ -1754,37 +1722,12 @@
                 let taskCount = 0;
 
                 for (const row of taskRows) {
-                    // Vérifier si la tâche est en retard
-                    const isLate = row.classList.contains('task_late_background_color') ||
-                                   row.querySelector('.task_late_icon') ||
-                                   row.querySelector('.task_late_divider') ||
-                                   row.querySelector('.fa-exclamation-triangle') ||
-                                   row.querySelector('[class*="late"]') ||
-                                   row.querySelector('[class*="overdue"]') ||
-                                   row.style.backgroundColor?.includes('red') ||
-                                   row.style.backgroundColor?.includes('ffcdd2');
-
-                    // Alternative : vérifier la date d'échéance
-                    const dateCell = row.querySelector('td.align_center');
-                    let dueDate = '';
-                    let isDatePast = false;
-
-                    if (dateCell) {
-                        const dateSpan = dateCell.querySelector('span:last-child');
-                        if (dateSpan) {
-                            dueDate = dateSpan.textContent.trim();
-                            const daysOverdue = this.calculateDaysOverdue(dueDate);
-                            isDatePast = daysOverdue > 0;
-                        }
-                    }
-
-                    Utils.log(`Tâche ${row.id}: isLate=${isLate}, isDatePast=${isDatePast}, dueDate=${dueDate}`);
-
-                    if (isLate || isDatePast) {
+                    const dueDate = TaskListUtils.dueDate(row);
+                    if (TaskListUtils.isOverdue(row,dueDate)) {
                         taskCount++;
                         const taskId = row.id.replace('task:', '');
 
-                        const titleSpan = row.querySelector('span.font_size_higher');
+                        const titleSpan = row.querySelector('.task_list_name, span.font_size_higher');
                         const clientLink = row.querySelector('a[href*="clients_card"]');
 
                         const daysOverdue = this.calculateDaysOverdue(dueDate);
@@ -3290,7 +3233,7 @@
                 emailsSent = [], emailsAffected = [], pendingEmailsCount = 0,
                 aircallCalls = [], tasksCompleted = [], tasksOverdue = [], pendingTasks = [],
                 logs = [], auditLogs = [], auditMeta = {}, journalEvents = [], crossChecks = {}, estimates = [], policies = [], claims = [],
-                assignedEstimates = { total: 0, statuses: [] },
+                assignedEstimates = { total: null, statuses: [], unavailable:true },
                 user, date, notes, aircallStatus
             } = this.data;
         
@@ -3301,7 +3244,8 @@
             const claimCounts = ActivityDictionary.counts(claims);
             const overduePendingTasks = pendingTasks.filter(task => task.daysOverdue > 0).length;
             const normalPendingTasks = Math.max(0, pendingTasks.length - overduePendingTasks);
-            const totalPending = (assignedEstimates.total || 0) + (pendingEmailsCount || 0) + pendingTasks.length;
+            const estimatesKnown = Number.isSafeInteger(assignedEstimates.total);
+            const totalPending = estimatesKnown ? assignedEstimates.total + (pendingEmailsCount || 0) + pendingTasks.length : '—';
         
             const subtypeLabels = {
                 apporteur: 'Apporteur',
@@ -3694,9 +3638,9 @@
                                     </div>
                                     <div class="ltoa-work-grid">
                                         <div class="ltoa-work-card main">
-                                            <div class="ltoa-work-card-head"><span>Devis à traiter</span><strong>${assignedEstimates.total || 0}</strong></div>
+                                            <div class="ltoa-work-card-head"><span>Devis à traiter</span><strong>${estimatesKnown ? assignedEstimates.total : '—'}</strong></div>
                                             <p>Devis actuellement assignés</p>
-                                            <div class="ltoa-work-statuses">${assignedStatuses || '<span class="ltoa-muted">Aucun devis assigné</span>'}</div>
+                                            <div class="ltoa-work-statuses">${assignedStatuses || '<span class="ltoa-muted">' + (estimatesKnown ? 'Aucun devis assigné' : 'Comptage indisponible. Relancez depuis le tableau de bord chargé.') + '</span>'}</div>
                                         </div>
                                         <div class="ltoa-work-card">
                                             <div class="ltoa-work-card-head"><span>Emails à traiter</span><strong>${pendingEmailsCount || 0}</strong></div>
@@ -5920,6 +5864,11 @@ ${chronoHTML}
                     .ltoa-picker-btn{border:1px solid #dfe4ea;background:#fff;color:#475467;border-radius:999px;padding:10px 15px;font:inherit;font-size:12px;font-weight:650;cursor:pointer}
                     .ltoa-picker-btn.primary{border-color:transparent;background:linear-gradient(180deg,#2c6bff,#2259da);color:#fff;box-shadow:0 14px 30px rgba(37,99,235,.22)}
                     @media(max-width:620px){.ltoa-quick-dates{grid-template-columns:1fr}.ltoa-picker-card{padding:18px}.ltoa-picker-actions{flex-direction:column-reverse}.ltoa-picker-btn{width:100%}}
+                    #ltoa-date-picker-modal .ltoa-picker-backdrop{font-family:inherit;padding:12px}
+                    #ltoa-date-picker-modal .ltoa-picker-card{max-height:92vh;overflow:auto;overscroll-behavior:contain;border-radius:var(--mdr-radius-lg,12px);background:var(--mdr-color-surface,#fff);color:var(--mdr-color-text,#131f2e);border:1px solid var(--mdr-color-border,#d2dae0);box-shadow:0 12px 36px #131f2e24}
+                    #ltoa-date-picker-modal :is(.ltoa-picker-btn,.ltoa-picker-input,.ltoa-picker-note,.ltoa-quick-date){font-family:inherit;border-radius:var(--mdr-radius-sm,6px);min-height:var(--button-height,33px);padding:6px 12px}
+                    #ltoa-date-picker-modal .ltoa-picker-btn.primary{background:var(--mdr-color-primary,#688396);color:var(--mdr-color-on-primary,#fff);box-shadow:none}
+                    #ltoa-date-picker-modal .ltoa-quick-date.active{border-color:var(--mdr-color-primary,#688396);background:var(--mdr-color-surface-page,#f5f6f7);color:var(--mdr-color-text,#131f2e)}
                 </style>
                 <div class="ltoa-picker-backdrop">
                     <div class="ltoa-picker-card" role="dialog" aria-modal="true" aria-labelledby="ltoa-picker-title">
@@ -6047,66 +5996,23 @@ ${chronoHTML}
         if (!window.location.href.includes('courtage.modulr.fr')) return;
         if (document.getElementById('ltoa-daily-report-v4-btn')) return;
 
-        // Créer le bouton dans le même style que les icônes Modulr
+        const header = document.querySelector('#main-header-nav.app_header_shortcuts');
+        const legacy = document.querySelector('#main-header-nav .content .left');
+        if (!header && !legacy) return;
         const button = document.createElement('a');
         button.id = 'ltoa-daily-report-v4-btn';
         button.href = '#';
-        button.className = 'left banner_icon';
-        button.title = 'Rapport du Jour';
-        button.style.cssText = 'cursor: pointer; text-decoration: none;';
-        button.innerHTML = '<span class="fa fa-chart-bar"></span>';
-
-        // Créer le badge (optionnel, on peut mettre un indicateur)
-        const badge = document.createElement('a');
-        badge.href = '#';
-        badge.className = 'banner_badge';
-        badge.title = 'Générer le rapport';
-        badge.style.cssText = 'cursor: pointer; background: #c62828 !important;';
-        badge.textContent = '📊';
-
-        // Chercher la zone left dans le header nav
-        const headerNavLeft = document.querySelector('#main-header-nav .content .left');
-
-        if (headerNavLeft) {
-            headerNavLeft.appendChild(button);
-            headerNavLeft.appendChild(badge);
-            Utils.log('Bouton ajouté dans header nav left (style Modulr)');
-        } else {
-            // Fallback: position fixe
-            const fallbackBtn = document.createElement('div');
-            fallbackBtn.id = 'ltoa-daily-report-v4-btn';
-            fallbackBtn.innerHTML = `
-                <button style="
-                    position: fixed;
-                    top: 8px;
-                    left: 350px;
-                    z-index: 2147483647;
-                    background: #c62828;
-                    color: white;
-                    border: none;
-                    padding: 5px 10px;
-                    border-radius: 3px;
-                    cursor: pointer;
-                    font-size: 12px;
-                ">📊 Rapport</button>
-            `;
-            document.body.appendChild(fallbackBtn);
-            fallbackBtn.querySelector('button').addEventListener('click', handleReportClick);
-            Utils.log('Bouton ajouté en position fixe (fallback)');
-            return;
-        }
-
-        // Event listeners
-        button.addEventListener('click', (e) => {
-            e.preventDefault();
-            handleReportClick();
-        });
-        badge.addEventListener('click', (e) => {
-            e.preventDefault();
-            handleReportClick();
-        });
-
-        Utils.log('Bouton rapport V4 ajouté avec succès (style Modulr) !');
+        button.title = 'Rapport du jour';
+        button.setAttribute('aria-label',button.title);
+        button.className = header ? 'ui_icon_button banner_icon' : 'left banner_icon';
+        button.innerHTML = '<span class="fa fa-chart-bar" aria-hidden="true"></span>';
+        button.addEventListener('click', e => { e.preventDefault(); handleReportClick(); });
+        if (header) {
+            const host = document.createElement('span');
+            host.className = 'app_header_shortcut low_margin_left';
+            host.append(button);
+            header.append(host);
+        } else legacy.append(button);
     }
 
     // ============================================
