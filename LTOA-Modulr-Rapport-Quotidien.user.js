@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA Modulr - Rapport Quotidien
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      5.10.2
+// @version      5.10.3
 // @description  Génération automatique du rapport d’activité quotidien dans Modulr
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -2675,7 +2675,7 @@
                     String(c.newValueRaw ?? '').trim() && String(c.newValueRaw).trim()!=='-');
 
                 if (actionCode==='3' && deleted==='1') return {known:true,technical:false,domain,label:'Email supprimé',subtype:'email_delete',confidence:'forte'};
-                if (actionCode==='1' && target) return {known:true,technical:false,domain,label:'Email classé / rattaché',subtype:'email_classified',confidence:'forte'};
+                if (log.tableKey==='emails' && actionCode==='1' && target) return {known:true,technical:false,domain,label:'Email classé / rattaché',subtype:'email_classified',confidence:'forte'};
                 if (read) {
                     const before=String(read.oldValueRaw||'-').trim(), after=String(read.newValueRaw||'-').trim();
                     if (after==='1') return {known:true,technical:false,domain,label:'Email lu',subtype:'email_read',confidence:'forte'};
@@ -2683,7 +2683,7 @@
                 }
                 if (status) {
                     const after=this.normalize(status.newValueRaw);
-                    if (['sent','envoye','envoyee'].includes(after)) return {known:true,technical:false,domain,label:'Email envoyé',subtype:'email_sent',confidence:'forte'};
+                    if (log.tableKey==='sent_emails' && ['sent','envoye','envoyee'].includes(after)) return {known:true,technical:false,domain,label:'Email envoyé',subtype:'email_sent',confidence:'forte'};
                     if (after.includes('email_in_queue') || after.includes('queue')) return {known:true,technical:true,domain,label:'Email mis en file d’envoi',subtype:'email_queue',confidence:'forte'};
                 }
                 if (has('assigned_to','assigned_by')) return {known:true,technical:false,domain,label:'Email attribué à un collaborateur',subtype:'email_assign',confidence:'forte'};
@@ -2791,6 +2791,45 @@
             if(a && b.startsWith(a)) return b.slice(a.length).replace(/^\s*[-–—:;,.]*\s*/,'').trim() || b;
             return b;
         },
+        // Les listes dépendent des filtres et de la pagination. Le journal personnel
+        // valide les actions, même si le message n'est plus visible dans la boîte.
+        reconcileMail(data, user, date) {
+            const owner=Utils.resolveUserKey(user);
+            if(!owner) return;
+            const groups=new Map();
+            for(const log of data.auditLogs || []){
+                const id=String(log.entityId||'');
+                if(!['emails','sent_emails'].includes(log.tableKey) || !/^[1-9]\d*$/.test(id)) continue;
+                if(Utils.resolveUserKey(log.user)!==owner || String(log.date).match(/\b\d{2}\/\d{2}\/\d{4}\b/)?.[0]!==date) continue;
+                const key=log.tableKey+':'+id;
+                if(!groups.has(key)) groups.set(key,[]);
+                groups.get(key).push(log);
+            }
+            for(const sent of [true,false]){
+                const field=sent?'emailsSent':'emailsAffected';
+                const byId=new Map(data[field].map(mail=>[String(mail.id),mail]));
+                for(const logs of groups.values()){
+                    if((logs[0].tableKey==='sent_emails')!==sent) continue;
+                    const id=String(logs[0].entityId);
+                    const proof=logs.find(log=>JournalEventDictionary.classify(log).subtype===(sent?'email_sent':'email_classified'));
+                    if(!proof){
+                        if(sent && logs.some(log=>this.newValue(log,'status')==='email_send_failure')) byId.delete(id);
+                        continue;
+                    }
+                    if(byId.has(id)) continue;
+                    const value=name=>logs.map(log=>this.entityValue(log,name)).find(Boolean)||'';
+                    const clients=new Set(logs.map(log=>this.clientId(log)).filter(Boolean));
+                    const mail={id,date,time:this.time(proof),source:'journal',body:'',
+                        subject:value('subject')||'Email n° '+id,
+                        clientId:clients.size===1?[...clients][0]:null,
+                        clientName:clients.size===1?(logs.find(log=>log.clientName)?.clientName||''):''};
+                    if(sent) mail.toEmail=value('to');
+                    else Object.assign(mail,{from:value('from'),fromEmail:value('from'),affectedTo:''});
+                    byId.set(id,mail);
+                }
+                data[field]=[...byId.values()];
+            }
+        },
         analyze({auditLogs=[],tasksCompleted=[],emailsSent=[],emailsAffected=[],aircallCalls=[],auditMeta={}}={}){
             const events=[];
             const uniqueById=(items,idFn)=>{ const map=new Map(); for(const item of items){const id=idFn(item); if(id&&!map.has(id)) map.set(id,item);} return map; };
@@ -2849,7 +2888,7 @@
             const emailMeta=new Map();
             for(const log of auditLogs){
                 if(JournalEventDictionary.domain(log)!=='Emails' || !log.entityId) continue;
-                const id=String(log.entityId);
+                const id=log.tableKey+':'+log.entityId;
                 const meta=emailMeta.get(id)||{id,clientId:null,clientName:'',subject:'',from:'',to:''};
                 meta.clientId=meta.clientId||this.clientId(log);
                 meta.clientName=meta.clientName||log.clientName||'';
@@ -2864,12 +2903,14 @@
                 const c=JournalEventDictionary.classify(log);
                 if(c.subtype==='email_sent' && log.entityId) journalSent.push({id:String(log.entityId),log});
             }
-            const engineEmailMap=uniqueById(emailsSent,e=>String(e.id||''));
+            const engineEmailMap=uniqueById(emailsSent.filter(e=>e.source!=='journal'),e=>String(e.id||''));
             const journalEmailMap=new Map(journalSent.map(x=>[x.id,x]));
             const sentJournalOnly=[...journalEmailMap.keys()].filter(id=>!engineEmailMap.has(id)).map(id=>journalEmailMap.get(id));
             const sentEngineOnly=[...engineEmailMap.keys()].filter(id=>!journalEmailMap.has(id)).map(id=>engineEmailMap.get(id));
+            const recoveredSent=new Set(emailsSent.filter(e=>e.source==='journal').map(e=>String(e.id)));
             for(const extra of sentJournalOnly){
-                const meta=emailMeta.get(extra.id)||{};
+                if(recoveredSent.has(extra.id)) continue;
+                const meta=emailMeta.get('sent_emails:'+extra.id)||{};
                 events.push({category:'emails',subtype:'email_sent_journal_only',source:'Journalisation',time:this.time(extra.log),title:meta.subject||`Email envoyé n° ${extra.id}`,clientId:meta.clientId,clientName:meta.clientName||'',entityId:extra.id,detail:meta.to?`À ${meta.to}`:'Détecté uniquement dans la journalisation',summary:''});
             }
 
@@ -2878,7 +2919,7 @@
             const existingAffected=new Set(emailsAffected.map(e=>String(e.id||'')));
             for(const log of auditLogs){
                 if(JournalEventDictionary.domain(log)!=='Emails' || !log.entityId) continue;
-                const id=String(log.entityId), meta=emailMeta.get(id)||{};
+                const id=String(log.entityId), meta=emailMeta.get(log.tableKey+':'+id)||{};
                 const classification=JournalEventDictionary.classify(log);
                 if(classification.subtype==='email_classified'){
                     const targetFields=['client_id','estimate_id','policy_id','claim_id','company_id','contact_id','folder_id'];
@@ -2915,7 +2956,7 @@
                     journalClassifiedMap.set(String(event.entityId),event);
                 }
             }
-            const engineClassifiedMap=uniqueById(emailsAffected,e=>String(e.id||''));
+            const engineClassifiedMap=uniqueById(emailsAffected.filter(e=>e.source!=='journal'),e=>String(e.id||''));
             const classifiedJournalOnly=[...journalClassifiedMap.keys()].filter(id=>!engineClassifiedMap.has(id)).map(id=>({id,event:journalClassifiedMap.get(id)}));
             const classifiedEngineOnly=[...engineClassifiedMap.keys()].filter(id=>!journalClassifiedMap.has(id)).map(id=>engineClassifiedMap.get(id));
 
@@ -3251,7 +3292,7 @@
                 ...emailsSent.map(email => `
                     <tr data-kind="sent">
                         <td class="ltoa-time">${Utils.escapeHtml(email.time || email.date || '')}</td>
-                        <td><span class="ltoa-tag ltoa-creation">Envoyé</span></td>
+                        <td><span class="ltoa-tag ltoa-creation">Envoyé${email.source==='journal'?' · Journal':''}</span></td>
                         <td class="ltoa-client">${Utils.escapeHtml(email.clientName || email.toEmail || '—')}</td>
                         <td class="ltoa-ref">Email n° ${Utils.escapeHtml(email.id || '—')}</td>
                         <td>${Utils.escapeHtml(email.subject || 'Sans objet')}</td>
@@ -3259,7 +3300,7 @@
                 ...emailsAffected.map(email => `
                     <tr data-kind="affected">
                         <td class="ltoa-time">${Utils.escapeHtml(email.time || email.date || '')}</td>
-                        <td><span class="ltoa-tag ltoa-update">Classé</span></td>
+                        <td><span class="ltoa-tag ltoa-update">Classé${email.source==='journal'?' · Journal':''}</span></td>
                         <td class="ltoa-client">${Utils.escapeHtml(email.clientName || email.fromEmail || email.from || '—')}</td>
                         <td class="ltoa-ref">Email n° ${Utils.escapeHtml(email.id || '—')}</td>
                         <td>${Utils.escapeHtml(email.subject || 'Sans objet')}</td>
@@ -5513,6 +5554,7 @@ ${chronoHTML}
             const pendingEmailsCount=await PendingEmailsCollector.collect(connectedUser,loader.updateStatus);
             const stockTime=new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
             if(!Number.isSafeInteger(pendingEmailsCount))warnReport('Compteur des mails à traiter indisponible');
+            JournalIntelligence.reconcileMail(resolvedData, connectedUser, Utils.getTodayDate());
             const intelligence = JournalIntelligence.analyze({
                 auditLogs: resolvedData.auditLogs || auditLogs,
                 tasksCompleted: resolvedData.tasksCompleted,
@@ -5796,7 +5838,7 @@ ${chronoHTML}
         host.className='app_header_shortcut ltoa-report-host';
         const button=document.createElement('a');
         button.id='ltoa-daily-report-v4-btn';button.href='#';
-        button.title='Rapport d’activité · 5.10.2';
+        button.title='Rapport d’activité · 5.10.3';
         button.setAttribute('aria-label','Rapport d’activité');
         button.className=header?'ui_icon_button banner_icon':'left banner_icon';
         button.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v17h18M8 15v-4m5 4V5m5 10V8"/></svg><span class="ltoa-report-text">Rapport</span>';
